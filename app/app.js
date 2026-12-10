@@ -104,12 +104,35 @@
     var cat = state.categories.filter(function (row) { return eq(row.name, name); })[0];
     return cat ? cat.defaultLocation : '';
   }
+  // Dates arrive as YYYY-MM-DD, YYYY-MM-DD HH:mm, ISO (YYYY-MM-DDTHH:mm...), a
+  // String(Date) value ("Tue Dec 01 2026 00:00:00 GMT-0600 (...)") or MM/DD/YYYY.
+  // Returns YYYY-MM-DD (with " HH:mm" when a time is present), or the text unchanged if unknown.
+  var STAMP_MONTHS_ = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+  function stampPad_(n) { n = Number(n); return (n < 10 ? '0' : '') + n; }
+  function normalizeStamp(value) {
+    var text = String(value == null ? '' : value).trim();
+    if (!text) return '';
+    var m = text.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ](\d{1,2}):(\d{2}))?/);
+    if (m) return m[1] + '-' + stampPad_(m[2]) + '-' + stampPad_(m[3]) + (m[4] != null ? ' ' + stampPad_(m[4]) + ':' + m[5] : '');
+    m = text.match(/^(?:[A-Za-z]{3}\.?[,]?\s+)?([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})(?:[,]?\s+(\d{1,2}):(\d{2}))?/);
+    if (m && STAMP_MONTHS_[m[1].slice(0, 3).toLowerCase()]) {
+      return m[3] + '-' + stampPad_(STAMP_MONTHS_[m[1].slice(0, 3).toLowerCase()]) + '-' + stampPad_(m[2]) + (m[4] != null ? ' ' + stampPad_(m[4]) + ':' + m[5] : '');
+    }
+    m = text.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[, ]+(\d{1,2}):(\d{2}))?/);
+    if (m) return m[3] + '-' + stampPad_(m[1]) + '-' + stampPad_(m[2]) + (m[4] != null ? ' ' + stampPad_(m[4]) + ':' + m[5] : '');
+    return text;
+  }
+  // Day-level key (YYYY-MM-DD) for "counted since the reset" checks.
+  function normalizeDateKey(value) {
+    var stamp = normalizeStamp(value);
+    return /^\d{4}-\d{2}-\d{2}/.test(stamp) ? stamp.slice(0, 10) : stamp;
+  }
   function itemNeedsCount(item) {
     if (!item || item.archived) return false;
     if (item.quantity == null || item.quantity === '') return true;
-    var resetOn = state.countsResetOn || '';
+    var resetOn = normalizeDateKey(state.countsResetOn || '');
     if (!resetOn) return false;
-    var last = item.lastCountedAt || '';
+    var last = normalizeDateKey(item.lastCountedAt || '');
     return !last || last < resetOn;
   }
   function uncounted(list) {
@@ -340,10 +363,10 @@
     }
   }
   function formatResetDate(iso) {
-    var match = String(iso || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+    var match = normalizeDateKey(iso).match(/^(\d{4})-(\d{2})-(\d{2})/);
     if (!match) return iso || '';
     var months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-    return months[Number(match[2]) - 1] + ' ' + Number(match[3]);
+    return months[Number(match[2]) - 1] + ' ' + Number(match[3]) + ', ' + match[1];
   }
   var MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   function parseStamp(value) {
@@ -394,9 +417,11 @@
     var localToday = clientToday();
     if (cachedToday && cachedToday.slice(0, 7) < localToday.slice(0, 7)) {
       var monthStart = localToday.slice(0, 7) + '-01';
-      if (!cached.countsResetOn || cached.countsResetOn < monthStart) cached.countsResetOn = monthStart;
+      var cachedReset = normalizeDateKey(cached.countsResetOn || '');
+      if (!cachedReset || cachedReset < monthStart) cached.countsResetOn = monthStart;
+      else cached.countsResetOn = cachedReset;
       (cached.items || []).forEach(function (item) {
-        var last = item.lastCountedAt || '';
+        var last = normalizeDateKey(item.lastCountedAt || '');
         if (item.archived) item.needsCount = false;
         else if (item.quantity == null || item.quantity === '') item.needsCount = true;
         else item.needsCount = !last || last < cached.countsResetOn;
@@ -1476,6 +1501,11 @@
         return;
       }
       endMutation(payload.id, res.item);
+      // Redraw so the list (To count filter, subtitle) reflects the saved count at once.
+      renderMain();
+      renderPanel();
+      renderSidebar();
+      renderHeader();
     }).catch(function (err) {
       delete savingCounts[payload.id];
       revertMutation(payload.id);
