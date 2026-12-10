@@ -433,6 +433,7 @@
     return !!state.selectedId;
   }
   function showItem(id, view) {
+    if (state.view === 'edit') state.draft = null;
     state.selectedId = id;
     state.overlay = null;
     if (isDesktop()) {
@@ -1059,7 +1060,7 @@
     if (state.view === 'count' || state.view === 'scan') { bottom.innerHTML = ''; return; }
     if (state.view === 'edit') {
       if (isDesktop()) { bottom.innerHTML = ''; return; }
-      bottom.innerHTML = '<div class="add-bar"><button class="primary full" data-action="save-item">Save item</button></div>';
+      bottom.innerHTML = '<div class="add-bar">' + editSaveButtonsHtml() + '</div>';
       return;
     }
     var low = state.items.filter(needsReorder).length;
@@ -1106,7 +1107,7 @@
     var panel = document.getElementById('detail-panel');
     if (!shouldShowPanel()) { panel.innerHTML = ''; return; }
     if (state.view === 'edit') {
-      panel.innerHTML = '<div class="panel-bar"><h2>' + (state.draft && state.draft.id ? 'Edit item' : 'Add item') + '</h2><button class="ghost" data-action="close-panel">Close</button></div><div class="panel-edit">' + renderEdit() + '<button class="primary full" data-action="save-item" style="margin-top:12px">Save item</button></div>';
+      panel.innerHTML = '<div class="panel-bar"><h2>' + (state.draft && state.draft.id ? 'Edit item' : 'Add item') + '</h2><button class="ghost" data-action="close-panel">Close</button></div><div class="panel-edit">' + renderEdit() + '<div style="margin-top:12px">' + editSaveButtonsHtml() + '</div></div>';
       return;
     }
     if (!findItem(state.selectedId)) { panel.innerHTML = ''; return; }
@@ -1174,8 +1175,8 @@
     var action = node.getAttribute('data-action');
     var id = node.getAttribute('data-id');
     if (action === 'save-threshold') { saveThreshold(id, node); }
-    else if (action === 'nav') { state.view = node.getAttribute('data-view'); state.tabView = state.view; state.overlay = null; render(); }
-    else if (action === 'back') { state.view = state.tabView || 'list'; state.overlay = null; render(); }
+    else if (action === 'nav') { state.view = node.getAttribute('data-view'); state.tabView = state.view; state.overlay = null; state.draft = null; render(); }
+    else if (action === 'back') { state.view = state.tabView || 'list'; state.overlay = null; state.draft = null; render(); }
     else if (action === 'close-panel') {
       if (state.view === 'edit') { state.view = state.tabView || 'list'; state.draft = null; }
       else state.selectedId = null;
@@ -1185,14 +1186,11 @@
     else if (action === 'filter-branch') { state.branchFilter = node.getAttribute('data-value'); render(); }
     else if (action === 'refresh') refresh();
     else if (action === 'add-item') {
-      state.draft = blankDraft();
-      if (isTonersView()) {
-        state.draft.category = 'Toners';
-        state.draft.location = categoryDefault('Toners') || '';
-      }
+      state.draft = newItemDraft();
       state.view = 'edit';
       if (isDesktop()) state.selectedId = null;
       render();
+      scrollEditToTop(false);
     }
     else if (action === 'open-order-link') {
       var href = node.getAttribute('href') || node.getAttribute('data-url') || '';
@@ -1200,7 +1198,7 @@
     }
     else if (action === 'open-item') showItem(id);
     else if (action === 'pick-unit') { applyPickedUnit('unit', node.getAttribute('data-value')); render(); }
-    else if (action === 'edit-item') { state.draft = draftFrom(findItem(id)); state.view = 'edit'; render(); }
+    else if (action === 'edit-item') { state.draft = draftFrom(findItem(id)); state.view = 'edit'; render(); scrollEditToTop(false); }
     else if (action === 'filter-menu') { state.overlay = { type: 'filter-menu' }; renderOverlay(); }
     else if (action === 'reset-filters') { state.categoryFilter = 'all'; state.overlay = null; render(); }
     else if (action === 'filter-status') { state.statusFilter = node.getAttribute('data-value'); render(); }
@@ -1220,7 +1218,8 @@
     else if (action === 'save-new-location') saveNewLocation();
     else if (action === 'toggle-more') { state.draft.more = !state.draft.more; render(); }
     else if (action === 'method') { state.draft.orderMethod = node.getAttribute('data-value'); render(); }
-    else if (action === 'save-item') saveDraft();
+    else if (action === 'save-item') saveDraft(false);
+    else if (action === 'save-and-add') saveDraft(true);
     else if (action === 'paste-url') pasteIntoItem(id);
     else if (action === 'paste-draft-url') pasteIntoDraft();
     else if (action === 'clear-review') clearReview(id);
@@ -1550,10 +1549,58 @@
       renderSidebar();
     });
   }
-  function saveDraft() {
+  // A fresh draft for a new item; inside Toners it starts on the Toners category.
+  function newItemDraft() {
+    var draft = blankDraft();
+    if (isTonersView() || state.tabView === 'toners') {
+      draft.category = 'Toners';
+      draft.location = categoryDefault('Toners') || '';
+    }
+    return draft;
+  }
+  function editSaveButtonsHtml() {
+    var draft = state.draft || {};
+    var saving = !!draft.saving;
+    var disabled = saving ? ' disabled aria-busy="true"' : '';
+    var saveLabel = saving && draft.saveMode !== 'another' ? 'Saving…' : 'Save item';
+    var html = '<div class="edit-save-actions"><button class="primary full" data-action="save-item"' + disabled + '>' + saveLabel + '</button>';
+    if (!draft.id) {
+      var anotherLabel = saving && draft.saveMode === 'another' ? 'Saving…' : 'Save &amp; add another';
+      html += '<button class="secondary full" data-action="save-and-add"' + disabled + '>' + anotherLabel + '</button>';
+    }
+    return html + '</div>';
+  }
+  // True while the user is still looking at the edit form this draft belongs to.
+  function stillOnDraft(draft) {
+    return !!draft && state.view === 'edit' && state.draft === draft;
+  }
+  // Only the edit form and its save buttons are redrawn, so typing and scroll positions elsewhere stay put.
+  function refreshEditSaveUi() {
+    if (isDesktop()) renderPanel();
+    else renderMain();
+    renderBottom();
+  }
+  // The form scrolls inside #main on the phone and inside #detail-panel on the computer.
+  function scrollEditToTop(focusName) {
+    try { window.scrollTo(0, 0); } catch (e) {}
+    var main = document.getElementById('main');
+    var panel = document.getElementById('detail-panel');
+    if (main && !isDesktop()) main.scrollTop = 0;
+    if (panel) panel.scrollTop = 0;
+    if (focusName && isDesktop() && panel) {
+      var input = panel.querySelector('[data-field="name"]');
+      if (input) { try { input.focus({ preventScroll: true }); } catch (e) { input.focus(); } }
+    }
+  }
+  function saveDraft(addAnother) {
     var draft = state.draft;
-    if (!draft.name.trim()) { draft.error = 'Add a name.'; renderMain(); return; }
-    if (!draft.category.trim()) { draft.error = 'Choose a category.'; renderMain(); return; }
+    if (!draft || draft.saving) return;
+    if (!draft.name.trim()) { draft.error = 'Add a name.'; refreshEditSaveUi(); return; }
+    if (!draft.category.trim()) { draft.error = 'Choose a category.'; refreshEditSaveUi(); return; }
+    draft.error = '';
+    draft.saving = true;
+    draft.saveMode = addAnother ? 'another' : 'item';
+    refreshEditSaveUi();
     var payload = {
       id: draft.id,
       name: draft.name,
@@ -1574,13 +1621,35 @@
       applyDefaultLocation: !draft.locationTouched && !draft.location
     };
     runServer('saveItem', payload).then(function (res) {
-      if (!res || res.ok === false) { draft.error = res && res.error || 'Could not save'; renderMain(); return; }
+      draft.saving = false;
+      draft.saveMode = '';
+      if (!res || res.ok === false) {
+        draft.error = res && res.error || 'Could not save';
+        if (stillOnDraft(draft)) refreshEditSaveUi();
+        else toast('Not saved. ' + draft.error);
+        return;
+      }
       applyLists(res.lists);
       mergeItem(res.item);
       persistBootCache();
       toast(draft.id ? 'Saved' : 'Item added');
+      // The user moved on or opened a new form meanwhile: do not pull them back.
+      if (!stillOnDraft(draft)) return;
+      if (addAnother && !draft.id) {
+        state.draft = newItemDraft();
+        state.view = 'edit';
+        render();
+        scrollEditToTop(true);
+        return;
+      }
       showItem(res.item.id);
-    }).catch(function (err) { draft.error = err.message; renderMain(); });
+    }).catch(function (err) {
+      draft.saving = false;
+      draft.saveMode = '';
+      draft.error = err && err.message ? err.message : 'Could not save';
+      if (stillOnDraft(draft)) refreshEditSaveUi();
+      else toast('Not saved. ' + draft.error);
+    });
   }
   function pasteIntoItem(id) {
     readClipboard().then(function (text) {
