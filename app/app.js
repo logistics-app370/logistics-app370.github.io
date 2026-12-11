@@ -132,7 +132,7 @@
     if (item.quantity == null || item.quantity === '') return true;
     var resetOn = normalizeDateKey(state.countsResetOn || '');
     if (!resetOn) return false;
-    var last = normalizeDateKey(item.lastCountedAt || '');
+    var last = normalizeDateKey(countedStamp(item));
     return !last || last < resetOn;
   }
   function uncounted(list) {
@@ -421,7 +421,7 @@
       if (!cachedReset || cachedReset < monthStart) cached.countsResetOn = monthStart;
       else cached.countsResetOn = cachedReset;
       (cached.items || []).forEach(function (item) {
-        var last = normalizeDateKey(item.lastCountedAt || '');
+        var last = normalizeDateKey(countedStamp(item));
         if (item.archived) item.needsCount = false;
         else if (item.quantity == null || item.quantity === '') item.needsCount = true;
         else item.needsCount = !last || last < cached.countsResetOn;
