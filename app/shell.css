@@ -53,3 +53,10 @@ body.people-open { overflow: hidden; }
 /* Add / edit item: Save item, and Save & add another for new items */
 .edit-save-actions { display: grid; gap: 8px; }
 .edit-save-actions button:disabled { opacity: .6; cursor: progress; }
+
+/* One-tap "Same": confirm last month's count is unchanged (only on items still to count). */
+.same-count { border: 1px solid var(--line); background: transparent; color: var(--accent); font-weight: 700; border-radius: 6px; padding: 0 6px; cursor: pointer; white-space: nowrap; }
+.inventory-card .stepper .same-count-card { grid-column: 1 / 3; min-height: 36px; font-size: 13px; }
+.desk-table .stepper .same-count-row { grid-column: 1 / 4; min-height: 30px; font-size: 12px; }
+.item-detail .same-count-detail { display: block; width: 100%; min-height: 48px; margin-top: 8px; font-size: 16px; border-radius: 8px; }
+.same-count:disabled { opacity: .6; cursor: progress; }

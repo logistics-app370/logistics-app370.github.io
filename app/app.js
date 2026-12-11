@@ -800,6 +800,7 @@
         '<button class="step" data-action="qty-dec" data-id="' + esc(item.id) + '" aria-label="Decrease ' + esc(item.name) + '">−</button>' +
         '<button class="qty" data-action="qty-edit" data-id="' + esc(item.id) + '">' + esc(shown) + '</button>' +
         '<button class="step plus" data-action="qty-inc" data-id="' + esc(item.id) + '" aria-label="Increase ' + esc(item.name) + '">+</button>' +
+        sameButtonHtml(item, 'card') +
       '</div></article>';
   }
   function itemRow(item) {
@@ -814,6 +815,7 @@
         '<button class="step" data-action="qty-dec" data-id="' + esc(item.id) + '" aria-label="Decrease ' + esc(item.name) + '">−</button>' +
         '<button class="qty" data-action="qty-edit" data-id="' + esc(item.id) + '">' + esc(shown) + '</button>' +
         '<button class="step plus" data-action="qty-inc" data-id="' + esc(item.id) + '" aria-label="Increase ' + esc(item.name) + '">+</button>' +
+        sameButtonHtml(item, 'row') +
       '</div></td>' +
       '<td class="col-counted">' + esc(formatCountedShort(item)) + '</td>' +
       '<td class="col-status"><span class="badge ' + esc(item.status.toLowerCase()) + '">' + esc(item.status) + '</span></td>' +
@@ -846,7 +848,7 @@
         '<div class="total-line">' + esc(preview) + '</div>' +
         '<p class="hint">Enter how many ' + esc(plural(2, unit)) + ' you see.</p>' +
       '</div>' +
-      '<button class="primary full" data-action="count-save">' + ((!entered && item.quantity == null) || (entered && Number(raw) === 0 && item.quantity == null) ? 'Save as zero' : 'Save and next') + '</button>' +
+      '<button class="primary full" data-action="count-save">' + countSaveLabel(item) + '</button>' +
       '<div class="row-actions" style="margin-top:8px"><button class="secondary" data-action="count-prev">Back</button><button class="secondary" data-action="count-skip">Skip</button></div>';
   }
     function renderItem() {
@@ -863,6 +865,7 @@
       '<div class="total-line">' + esc(item.status === 'Uncounted' ? 'Not counted yet' : (item.onHandDisplay || '0')) + '</div>' +
       '<p class="counted-line counted-line-full">' + esc(formatCountedFull(item)) + '</p>' +
       '<button class="primary full" data-action="count-one" data-id="' + esc(item.id) + '">Count this item</button>' +
+      sameButtonHtml(item, 'detail') +
       (contentsNote(item) ? '' : '<p class="hint">Add what is inside, like 5 boxes per case, when you edit the item if you want that reminder.</p>') +
       renderThreshold(item) +
       (item.reorderDisplay ? '<p>Reorder quantity ' + esc(item.reorderDisplay) + '</p>' : '') +
@@ -1232,6 +1235,7 @@
     else if (action === 'start-first-count') startCount(true);
     else if (action === 'count-one') startCount(false, [id]);
     else if (action === 'qty-inc' || action === 'qty-dec' || action === 'qty-edit') qtyTap(id, action);
+    else if (action === 'qty-same') markSame(id);
     else if (action === 'unit-step') stepCountUnit(node.getAttribute('data-unit'), Number(node.getAttribute('data-dir')));
     else if (action === 'count-save') saveCount(false);
     else if (action === 'count-skip') moveCount(1, true);
@@ -1297,7 +1301,7 @@
         var value = countsToBase(state.countInputs, item);
         total.textContent = !entered && item.quantity == null ? 'Not counted yet' : formatCount(value, item);
         var saveBtn = document.querySelector('[data-action="count-save"]');
-        if (saveBtn) saveBtn.textContent = (value === 0 && item.quantity == null) ? 'Save as zero' : 'Save and next';
+        if (saveBtn) saveBtn.innerHTML = countSaveLabel(item);
       }
     }
     if (field && field.indexOf('vendor-') === 0 && state.overlay && state.overlay.vendor) {
@@ -1531,6 +1535,69 @@
     state.count.index = next;
     loadCountInputs();
     render();
+  }
+  var sameInFlight = {};
+  function canMarkSame(item) {
+    return !!item && !item.archived && item.quantity != null && item.quantity !== '' && itemNeedsCount(item);
+  }
+  // Text for what a "Same" tap confirms, e.g. "3 each".
+  function sameCountText(item) {
+    return item.onHandDisplay || formatCount(item.quantity, item) || qtyNum(item.quantity);
+  }
+  function sameButtonHtml(item, where) {
+    if (!canMarkSame(item)) return '';
+    var busy = !!sameInFlight[item.id];
+    var label = where === 'detail' ? 'Same count (' + esc(sameCountText(item)) + ')' : 'Same';
+    return '<button type="button" class="same-count same-count-' + where + '" data-action="qty-same" data-id="' + esc(item.id) + '" aria-label="Mark same count for ' + esc(item.name) + '"' + (busy ? ' disabled aria-busy="true"' : '') + '>' + label + '</button>';
+  }
+  function markSame(id) {
+    var item = findItem(id);
+    if (!item || !canMarkSame(item)) return;
+    if (sameInFlight[id] || qtyQueue[id] || savingCounts[id]) return;
+    var quantity = Number(item.quantity);
+    sameInFlight[id] = true;
+    beginMutation(item);
+    item.lastCountedAt = (state.today || clientToday()) + ' 12:00';
+    applyLocalStatus(item);
+    persistBootCache();
+    renderMain();
+    renderPanel();
+    renderSidebar();
+    renderHeader();
+    toast(item.name + ' · Same (' + sameCountText(item) + ')');
+    runServer('setQuantity', { id: id, quantity: quantity }).then(function (res) {
+      if (!res || res.ok === false) throw new Error(res && res.error || 'Could not save the count');
+      delete sameInFlight[id];
+      endMutation(id, res.item);
+      renderMain();
+      renderPanel();
+      renderSidebar();
+      renderHeader();
+    }).catch(function (err) {
+      delete sameInFlight[id];
+      revertMutation(id);
+      persistBootCache();
+      toast('Not saved. ' + (err && err.message ? err.message : 'Try again.'));
+      renderMain();
+      renderPanel();
+      renderSidebar();
+      renderHeader();
+    });
+  }
+  // Count mode: the input is prefilled with last month's number, so "Save and next" already
+  // confirms it. Say "Same" when the entered number matches, so that is obvious.
+  function countSaveLabel(item) {
+    var unit = itemUnit(item);
+    var raw = state.countInputs[unit];
+    var entered = raw !== '' && raw != null;
+    if (!entered && item.quantity == null) return 'Save as zero';
+    if (entered && Number(raw) === 0 && item.quantity == null) return 'Save as zero';
+    if (entered && canMarkSame(item) && Number(countsToBase(state.countInputs, item)) === Number(item.quantity)) {
+      var c = state.count;
+      var more = !!c && c.index < c.ids.length - 1;
+      return 'Same (' + esc(sameCountText(item)) + ')' + (more ? ' · next' : '');
+    }
+    return 'Save and next';
   }
   function qtyTap(id, action) {
     var item = findItem(id);
