@@ -156,7 +156,9 @@
       } else if (state.categoryFilter !== 'all' && item.category !== state.categoryFilter) return false;
       if (!q) return true;
       var hay = [item.name, item.category, item.location, item.specific, item.stockedAt, item.vendor, item.sku, item.id, item.notes].join(' ').toLowerCase();
-      return hay.indexOf(q) !== -1;
+      if (hay.indexOf(q) !== -1) return true;
+      var words = q.split(/\s+/).filter(Boolean);
+      return words.length > 1 && words.every(function (w) { return hay.indexOf(w) !== -1; });
     });
   }
   function grouped(items) {
@@ -507,17 +509,117 @@
     qrMemo[key] = result;
     return result;
   }
-  function parseScan(text) {
-    var raw = String(text || '').trim();
-    if (!raw) return '';
-    try {
-      var url = new URL(raw);
-      var item = url.searchParams.get('item');
-      if (item) return item.replace(/[^A-Za-z0-9\-]/g, '');
-    } catch (err) {}
-    var match = raw.match(/ITM-\d+/i);
-    return match ? match[0].toUpperCase() : '';
+  /* scan-match:start */
+  // What a printed code may hold: an item ID, an item name, a SKU, a link with an ID or name in it, or a little JSON.
+  var SCAN_PARAMS = ['item', 'itemid', 'item_id', 'id', 'sku', 'name', 'itemname', 'item_name', 'q', 'query', 'search', 's', 'text', 'code'];
+  function scanClean(value) {
+    return String(value == null ? '' : value).replace(/[\u0000-\u001f\u007f\ufeff\u200b]/g, ' ').replace(/\s+/g, ' ').trim();
   }
+  function scanNorm(value) {
+    return scanClean(value).toLowerCase().replace(/&/g, ' and ').replace(/['\u2019]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+  }
+  function scanCandidates(text) {
+    var raw = scanClean(text);
+    var out = [];
+    function add(value) {
+      var v = scanClean(value);
+      if (v && out.indexOf(v) === -1) out.push(v);
+    }
+    function addId(value) {
+      var m = String(value || '').match(/\bITM[-_ ]?(\d+)\b/i);
+      if (m) add('ITM-' + m[1]);
+    }
+    if (!raw) return out;
+    add(raw);
+    if (/^[\[{]/.test(raw)) {
+      try {
+        var obj = JSON.parse(raw);
+        if (Array.isArray(obj)) obj = obj[0];
+        if (obj && typeof obj === 'object') {
+          Object.keys(obj).forEach(function (key) {
+            if (SCAN_PARAMS.indexOf(key.toLowerCase()) !== -1 && typeof obj[key] !== 'object') add(obj[key]);
+          });
+        }
+      } catch (err) {}
+    }
+    var asUrl = null;
+    if (/^[a-z][a-z0-9+.\-]*:\/\//i.test(raw)) {
+      try { asUrl = new URL(raw); } catch (err) { asUrl = null; }
+    } else if (/^www\.[^\s]+\.[a-z]{2,}/i.test(raw)) {
+      try { asUrl = new URL('https://' + raw); } catch (err) { asUrl = null; }
+    }
+    if (asUrl) {
+      var bags = [asUrl.searchParams];
+      if (asUrl.hash && asUrl.hash.indexOf('=') !== -1) {
+        try { bags.push(new URLSearchParams(asUrl.hash.replace(/^#\/?\??/, ''))); } catch (err) {}
+      }
+      SCAN_PARAMS.forEach(function (key) {
+        bags.forEach(function (bag) { if (bag.get(key)) add(bag.get(key)); });
+      });
+      var seg = '';
+      try { seg = decodeURIComponent(asUrl.pathname.split('/').filter(Boolean).pop() || ''); } catch (err) { seg = ''; }
+      if (seg && !/^(exec|dev|index\.html?|app|items?|i)$/i.test(seg) && !/\.(html?|php|aspx?)$/i.test(seg)) add(seg.replace(/[-_+]+/g, ' '));
+      if (asUrl.hash && asUrl.hash.indexOf('=') === -1 && asUrl.hash.length > 1) {
+        try { add(decodeURIComponent(asUrl.hash.slice(1))); } catch (err) {}
+      }
+    }
+    out.slice().forEach(addId);
+    var firstLine = String(text || '').split(/[\r\n]+/).map(scanClean).filter(Boolean)[0];
+    if (firstLine) add(firstLine);
+    return out;
+  }
+  function scanTokens(norm) { return norm ? norm.split(' ') : []; }
+  // -> { kind: 'one' | 'many' | 'none', item, matches, query }
+  function matchScan(text, items) {
+    items = items || [];
+    var cands = scanCandidates(text);
+    var raw = scanClean(text);
+    var live = items.filter(function (item) { return !item.archived; });
+    function pick(list) {
+      var kept = list.filter(function (item) { return !item.archived; });
+      return kept.length ? kept : list;
+    }
+    function result(list, query) {
+      if (list.length === 1) return { kind: 'one', item: list[0], matches: list, query: query };
+      return { kind: 'many', item: null, matches: list, query: query };
+    }
+    var i, j;
+    for (i = 0; i < cands.length; i++) {
+      var c = cands[i];
+      var cl = c.toLowerCase();
+      var byId = items.filter(function (item) { return String(item.id || '').toLowerCase() === cl; });
+      if (byId.length) return result(byId.slice(0, 1), c);
+    }
+    for (i = 0; i < cands.length; i++) {
+      var n = scanNorm(cands[i]);
+      if (!n) continue;
+      var bySku = items.filter(function (item) { return item.sku && scanNorm(item.sku) === n; });
+      if (bySku.length) return result(pick(bySku), cands[i]);
+      var byName = items.filter(function (item) { return scanNorm(item.name) === n; });
+      if (byName.length) return result(pick(byName), cands[i]);
+    }
+    // Near matches: every word of the code is in the name, or the whole name is inside the code.
+    for (i = 0; i < cands.length; i++) {
+      var q = scanNorm(cands[i]);
+      if (q.length < 2 || /^itm \d+$/.test(q)) continue;
+      var words = scanTokens(q);
+      var near = live.filter(function (item) {
+        var nm = scanNorm(item.name);
+        if (!nm) return false;
+        if (words.every(function (w) { return nm.indexOf(w) !== -1; })) return true;
+        return nm.length >= 4 && (' ' + q + ' ').indexOf(' ' + nm + ' ') !== -1;
+      });
+      if (near.length) {
+        return result(near, cands[i]);
+      }
+    }
+    var best = '';
+    for (j = 0; j < cands.length; j++) {
+      if (cands[j] !== raw || !/^[a-z][a-z0-9+.\-]*:\/\//i.test(raw)) { best = cands[j]; break; }
+    }
+    return { kind: 'none', item: null, matches: [], query: (best || raw).slice(0, 80) };
+  }
+  /* scan-match:end */
   function buildMailto(vendorName, lines) {
     var vendor = vendorByName(vendorName);
     var to = '';
@@ -2015,7 +2117,7 @@
     });
   }
 
-  var scan = { stream: null, timer: 0 };
+  var scan = { stream: null, timer: 0, gen: 0, video: null, starting: false };
   function isIOS() {
     var ua = String((typeof navigator !== 'undefined' && navigator.userAgent) || '');
     if (/iPad|iPhone|iPod/.test(ua)) return true;
@@ -2065,17 +2167,18 @@
     if (mode === 'live') setScanHelp('Point the camera at a label.', '');
     else setScanHelp('The live camera is not available here. Take a photo of the label instead.', '');
   }
-  function decodeQrImageData(imageData) {
+  // Reads one QR code from pixels. Returns the raw text in the code, or ''.
+  function decodeQrImageData(imageData, both) {
     if (typeof jsQR !== 'function' || !imageData) return '';
-    var code = jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: 'attemptBoth' });
-    return code && code.data ? parseScan(code.data) : '';
+    var code = jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: both ? 'attemptBoth' : 'dontInvert' });
+    return code && code.data ? String(code.data) : '';
   }
-  function decodeQrFromCanvas(canvas) {
+  function decodeQrFromCanvas(canvas, both) {
     if (!canvas || !canvas.getContext) return '';
     var ctx = canvas.getContext('2d', { willReadFrequently: true });
-    return decodeQrImageData(ctx.getImageData(0, 0, canvas.width, canvas.height));
+    return decodeQrImageData(ctx.getImageData(0, 0, canvas.width, canvas.height), both);
   }
-  function paintAndDecode(canvas, source, maxSide) {
+  function paintAndDecode(canvas, source, maxSide, both) {
     var width = source.width || source.videoWidth || 0;
     var height = source.height || source.videoHeight || 0;
     if (!width || !height) return '';
@@ -2086,7 +2189,7 @@
     canvas.height = h;
     var ctx = canvas.getContext('2d', { willReadFrequently: true });
     ctx.drawImage(source, 0, 0, w, h);
-    return decodeQrFromCanvas(canvas);
+    return decodeQrFromCanvas(canvas, both);
   }
   function loadImageBitmap(file) {
     if (typeof createImageBitmap === 'function') {
@@ -2102,15 +2205,27 @@
       img.src = url;
     });
   }
-  function openScannedItem(id, errorBox) {
-    if (id && findItem(id)) {
-      stopScan();
-      showItem(id);
-      toast('Found ' + findItem(id).name);
-      return true;
+  // A code was read: open the item, or show the list searched for what the code said.
+  function openScannedText(text) {
+    var found = matchScan(text, state.items);
+    stopScan();
+    if (found.kind === 'one') {
+      showItem(found.item.id);
+      toast('Found ' + found.item.name);
+      return found;
     }
-    if (errorBox) errorBox.textContent = id ? 'No item with ID ' + id + '.' : 'That code is not one of these labels.';
-    return false;
+    state.query = found.query;
+    state.statusFilter = 'all';
+    state.categoryFilter = 'all';
+    state.selectedId = null;
+    state.overlay = null;
+    state.view = 'list';
+    state.tabView = 'list';
+    render();
+    toast(found.kind === 'many'
+      ? found.matches.length + ' items match "' + found.query + '"'
+      : 'No item matches "' + found.query + '". Search is filled in.');
+    return found;
   }
   function handleScanPhoto(input) {
     var file = input && input.files && input.files[0];
@@ -2123,23 +2238,50 @@
     setScanHelp('Reading the label…', '');
     loadImageBitmap(file).then(function (bitmap) {
       var canvas = document.getElementById('scan-canvas') || document.createElement('canvas');
-      var id = paintAndDecode(canvas, bitmap, 1600) || paintAndDecode(canvas, bitmap, 2400) || paintAndDecode(canvas, bitmap, 800);
+      var text = paintAndDecode(canvas, bitmap, 1600, true) || paintAndDecode(canvas, bitmap, 2400, true) || paintAndDecode(canvas, bitmap, 800, true) || paintAndDecode(canvas, bitmap, 1200, true);
       if (bitmap && bitmap.close) bitmap.close();
-      if (openScannedItem(id, document.getElementById('scan-error'))) return;
-      if (!id) setScanHelp('Take another photo of the label.', 'Could not read a label in that photo. Try a closer, well-lit shot.');
+      if (text) { openScannedText(text); return; }
+      setScanHelp('Take another photo of the label.', 'Could not read a label in that photo. Try a closer, well-lit shot.');
     }).catch(function () {
       setScanHelp('Take another photo of the label.', 'Could not open that photo. Try taking it again.');
     });
   }
   function stopScan() {
+    scan.gen++;
+    scan.starting = false;
     if (scan.timer) cancelAnimationFrame(scan.timer);
     scan.timer = 0;
     if (scan.stream) scan.stream.getTracks().forEach(function (track) { track.stop(); });
     scan.stream = null;
-    var video = document.getElementById('scan-video');
+    var video = scan.video || document.getElementById('scan-video');
+    scan.video = null;
     if (video) {
       try { video.srcObject = null; } catch (err) {}
     }
+  }
+  function cameraMessage(err) {
+    var name = err && err.name;
+    if (name === 'NotAllowedError' || name === 'SecurityError' || name === 'PermissionDeniedError') {
+      return 'Camera access is off for this app. Turn it on in Settings, then Safari, then Camera, or take a photo of the label.';
+    }
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') return 'No camera was found. Take a photo of the label instead.';
+    if (name === 'NotReadableError' || name === 'TrackStartError') return 'The camera is busy in another app. Close it, or take a photo of the label.';
+    return 'The live camera did not start. Take a photo of the label instead.';
+  }
+  function openCamera() {
+    var tries = [
+      { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
+      { video: { facingMode: 'environment' }, audio: false },
+      { video: true, audio: false }
+    ];
+    var attempt = function (i) {
+      return navigator.mediaDevices.getUserMedia(tries[i]).catch(function (err) {
+        var denied = err && (err.name === 'NotAllowedError' || err.name === 'SecurityError' || err.name === 'PermissionDeniedError');
+        if (denied || i >= tries.length - 1) throw err;
+        return attempt(i + 1);
+      });
+    };
+    return attempt(0);
   }
   function startScan() {
     var err = document.getElementById('scan-error');
@@ -2153,39 +2295,55 @@
       setScanMode('photo');
       return;
     }
-    navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false }).then(function (stream) {
-      if (state.view !== 'scan') {
-        stream.getTracks().forEach(function (track) { track.stop(); });
-        return;
-      }
-      scan.stream = stream;
+    var videoNow = document.getElementById('scan-video');
+    // Every screen redraw asks for a scan; keep the running one when its video is still on the page.
+    if (videoNow && scan.video === videoNow && videoNow.isConnected && (scan.stream || scan.starting)) return;
+    stopScan();
+    var gen = scan.gen;
+    scan.starting = true;
+    scan.video = videoNow;
+    openCamera().then(function (stream) {
       var video = document.getElementById('scan-video');
       var canvas = document.getElementById('scan-canvas');
-      if (!video || !canvas) {
+      if (gen !== scan.gen || state.view !== 'scan' || !video || !canvas) {
         stream.getTracks().forEach(function (track) { track.stop(); });
         return;
       }
+      scan.starting = false;
+      scan.stream = stream;
+      scan.video = video;
       setScanMode('live');
+      video.muted = true;
+      video.setAttribute('muted', '');
+      video.setAttribute('playsinline', '');
+      video.setAttribute('webkit-playsinline', '');
       video.srcObject = stream;
       var play = video.play();
       if (play && play.catch) play.catch(function () {});
       var ctx = canvas.getContext('2d', { willReadFrequently: true });
-      var tick = function () {
-        if (state.view !== 'scan') return;
-        if (video.readyState === video.HAVE_ENOUGH_DATA) {
-          canvas.width = video.videoWidth || 320;
-          canvas.height = video.videoHeight || 240;
-          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-          var id = decodeQrImageData(ctx.getImageData(0, 0, canvas.width, canvas.height));
-          if (id) {
-            if (openScannedItem(id, err)) return;
-          }
-        }
+      var last = 0;
+      var tick = function (now) {
+        if (gen !== scan.gen || state.view !== 'scan') return;
         scan.timer = requestAnimationFrame(tick);
+        if (now && now - last < 120) return;
+        last = now || 0;
+        if (video.readyState >= 2 && video.videoWidth) {
+          var scale = Math.min(1, 720 / Math.max(video.videoWidth, video.videoHeight));
+          canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+          canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          var text = decodeQrImageData(ctx.getImageData(0, 0, canvas.width, canvas.height), false);
+          if (text) openScannedText(text);
+        }
       };
-      tick();
-    }).catch(function () {
-      if (state.view === 'scan') setScanMode('photo');
+      scan.timer = requestAnimationFrame(tick);
+    }).catch(function (e) {
+      if (gen !== scan.gen) return;
+      scan.starting = false;
+      if (state.view === 'scan') {
+        setScanMode('photo');
+        setScanHelp(null, cameraMessage(e));
+      }
     });
   }
 
