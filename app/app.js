@@ -743,6 +743,11 @@
       'a.order-open-btn{display:flex;align-items:center;justify-content:center;margin-top:8px;text-decoration:none;color:inherit;box-sizing:border-box;}',
       '.scan-video{width:100%;border-radius:16px;background:#111;min-height:220px;display:block;margin:0 0 12px;}',
       '.scan-video[hidden]{display:none;}',
+      '.scan-stage{position:relative;overflow:hidden;border-radius:16px;margin:0 0 12px;}',
+      '.scan-stage .scan-video{margin:0;}',
+      '.scan-reticle{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);border:3px solid rgba(255,255,255,.9);border-radius:14px;box-shadow:0 0 0 999px rgba(0,0,0,.28);pointer-events:none;}',
+      '.scan-reticle[hidden]{display:none;}',
+      '.scan-search-btn{margin-top:12px;}',
       '.scan-photo-input{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);border:0;}',
       'label.scan-photo-btn{display:flex;align-items:center;justify-content:center;margin-top:12px;text-align:center;cursor:pointer;box-sizing:border-box;}'
     ].join('');
@@ -1177,12 +1182,15 @@
   }
   function renderScan() {
     return '<div class="card scan-card">' +
-      '<video id="scan-video" class="scan-video" playsinline muted autoplay hidden></video>' +
+      '<div class="scan-stage"><video id="scan-video" class="scan-video" playsinline muted autoplay hidden></video><div class="scan-reticle" id="scan-reticle" aria-hidden="true" hidden></div></div>' +
       '<canvas id="scan-canvas" hidden></canvas>' +
       '<p id="scan-help">The live camera is not always available here. Take a photo of the label instead.</p>' +
       '<p class="error-text" id="scan-error"></p>' +
       '<input id="scan-photo" class="scan-photo-input" type="file" accept="image/*" capture="environment" tabindex="-1" aria-hidden="true">' +
       '<label for="scan-photo" class="primary full scan-photo-btn" id="scan-photo-btn">Take a photo of the label</label>' +
+      '<input id="scan-library" class="scan-photo-input" type="file" accept="image/*" tabindex="-1" aria-hidden="true">' +
+      '<label for="scan-library" class="secondary full scan-photo-btn">Choose a photo from your library</label>' +
+      '<button class="secondary full scan-search-btn" data-action="nav" data-view="list">Search by name instead</button>' +
       '<p class="hint">Taking a photo opens the iPhone camera without a special permission. You can also point the iPhone Camera app at a printed label, or search by name.</p></div>';
   }
   function renderBottom() {
@@ -1414,7 +1422,7 @@
     if (field === 'paste-url') state.pasteBuffer = event.target.value;
   }
   function onChange(event) {
-    if (event.target && event.target.id === 'scan-photo') {
+    if (event.target && (event.target.id === 'scan-photo' || event.target.id === 'scan-library')) {
       handleScanPhoto(event.target);
       return;
     }
@@ -2148,6 +2156,8 @@
   function setScanMode(mode) {
     var video = document.getElementById('scan-video');
     var btn = document.getElementById('scan-photo-btn');
+    var reticle = document.getElementById('scan-reticle');
+    if (reticle) { if (mode === 'live') reticle.removeAttribute('hidden'); else reticle.setAttribute('hidden', ''); }
     if (video) {
       if (mode === 'live') video.removeAttribute('hidden');
       else {
@@ -2164,7 +2174,7 @@
         btn.textContent = 'Take a photo of the label';
       }
     }
-    if (mode === 'live') setScanHelp('Point the camera at a label.', '');
+    if (mode === 'live') setScanHelp('Hold the phone about 6 to 12 inches from the label and keep the code inside the box.', '');
     else setScanHelp('The live camera is not available here. Take a photo of the label instead.', '');
   }
   // Reads one QR code from pixels. Returns the raw text in the code, or ''.
@@ -2224,7 +2234,7 @@
     render();
     toast(found.kind === 'many'
       ? found.matches.length + ' items match "' + found.query + '"'
-      : 'No item matches "' + found.query + '". Search is filled in.');
+      : 'Scanned "' + found.query + '". No item matches. Search is filled in.');
     return found;
   }
   function handleScanPhoto(input) {
@@ -2238,7 +2248,10 @@
     setScanHelp('Reading the label…', '');
     loadImageBitmap(file).then(function (bitmap) {
       var canvas = document.getElementById('scan-canvas') || document.createElement('canvas');
-      var text = paintAndDecode(canvas, bitmap, 1600, true) || paintAndDecode(canvas, bitmap, 2400, true) || paintAndDecode(canvas, bitmap, 800, true) || paintAndDecode(canvas, bitmap, 1200, true);
+      // A sharp still has far more pixels than a code needs; try several sizes because a very large image can fail where a smaller one reads.
+      var text = '';
+      var sizes = [1200, 1600, 900, 2000, 700, 2400, 500];
+      for (var si = 0; si < sizes.length && !text; si++) text = paintAndDecode(canvas, bitmap, sizes[si], true);
       if (bitmap && bitmap.close) bitmap.close();
       if (text) { openScannedText(text); return; }
       setScanHelp('Take another photo of the label.', 'Could not read a label in that photo. Try a closer, well-lit shot.');
@@ -2270,6 +2283,7 @@
   }
   function openCamera() {
     var tries = [
+      { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } }, audio: false },
       { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
       { video: { facingMode: 'environment' }, audio: false },
       { video: true, audio: false }
@@ -2282,6 +2296,32 @@
       });
     };
     return attempt(0);
+  }
+  // Passes over the live picture. The code is small in a wide frame, so most passes look at the middle at full camera resolution
+  // (one video pixel per canvas pixel); some look at the whole frame at two sizes. The slow full-size pass runs rarely.
+  var SCAN_PASSES = [
+    { crop: 0.6, cap: 720 }, { crop: 1, cap: 960 }, { crop: 0.6, cap: 720 }, { crop: 0.9, cap: 1000 },
+    { crop: 0.6, cap: 720 }, { crop: 1, cap: 960 }, { crop: 0.6, cap: 720 }, { crop: 1, cap: 1920, both: true }
+  ];
+  function scanFramePass(video, canvas, ctx, pass) {
+    var vw = video.videoWidth, vh = video.videoHeight;
+    var side = Math.min(vw, vh) * pass.crop;
+    var sw = pass.crop === 1 ? vw : Math.round(side);
+    var sh = pass.crop === 1 ? vh : Math.round(side);
+    var sx = Math.round((vw - sw) / 2), sy = Math.round((vh - sh) / 2);
+    var scale = Math.min(1, pass.cap / Math.max(sw, sh));
+    canvas.width = Math.max(1, Math.round(sw * scale));
+    canvas.height = Math.max(1, Math.round(sh * scale));
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+    return decodeQrImageData(ctx.getImageData(0, 0, canvas.width, canvas.height), !!pass.both);
+  }
+  // The box on screen is the middle part the scanner reads at full resolution.
+  function sizeReticle(video) {
+    var box = document.getElementById('scan-reticle');
+    if (!box || !video || !video.clientWidth) return;
+    var side = Math.round(Math.min(video.clientWidth, video.clientHeight) * 0.6);
+    box.style.width = side + 'px';
+    box.style.height = side + 'px';
   }
   function startScan() {
     var err = document.getElementById('scan-error');
@@ -2321,21 +2361,47 @@
       var play = video.play();
       if (play && play.catch) play.catch(function () {});
       var ctx = canvas.getContext('2d', { willReadFrequently: true });
-      var last = 0;
+      // Keep the camera sharp as the phone moves, where the browser allows it.
+      try {
+        var track = stream.getVideoTracks()[0];
+        var caps = track && track.getCapabilities ? track.getCapabilities() : null;
+        if (caps && caps.focusMode && caps.focusMode.indexOf('continuous') !== -1) track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(function () {});
+      } catch (e2) {}
+      var detector = null;
+      try {
+        if (typeof BarcodeDetector === 'function') detector = new BarcodeDetector({ formats: ['qr_code'] });
+      } catch (e3) { detector = null; }
+      var last = 0, busy = false, count = 0, hinted = false, started = Date.now();
       var tick = function (now) {
         if (gen !== scan.gen || state.view !== 'scan') return;
         scan.timer = requestAnimationFrame(tick);
-        if (now && now - last < 120) return;
+        if (busy) return;
+        if (now && now - last < 60) return;
         last = now || 0;
-        if (video.readyState >= 2 && video.videoWidth) {
-          var scale = Math.min(1, 720 / Math.max(video.videoWidth, video.videoHeight));
-          canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
-          canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
-          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-          var text = decodeQrImageData(ctx.getImageData(0, 0, canvas.width, canvas.height), false);
-          if (text) openScannedText(text);
+        if (!(video.readyState >= 2 && video.videoWidth)) return;
+        if (!(count % 16)) sizeReticle(video);
+        var pass = count++;
+        var finish = function (text) {
+          busy = false;
+          if (gen !== scan.gen || state.view !== 'scan') return;
+          if (text) { openScannedText(text); return; }
+          if (!hinted && Date.now() - started > 8000) {
+            hinted = true;
+            setScanHelp('Still looking. Move a little closer or farther, keep the code inside the box, or take a photo of the label.', '');
+          }
+        };
+        busy = true;
+        if (detector && pass % 2 === 0) {
+          detector.detect(video).then(function (codes) {
+            finish(codes && codes[0] && codes[0].rawValue ? String(codes[0].rawValue) : '');
+          }, function () { detector = null; finish(''); });
+          return;
         }
+        var text = '';
+        try { text = scanFramePass(video, canvas, ctx, SCAN_PASSES[pass % SCAN_PASSES.length]); } catch (e4) { text = ''; }
+        finish(text);
       };
+      sizeReticle(video);
       scan.timer = requestAnimationFrame(tick);
     }).catch(function (e) {
       if (gen !== scan.gen) return;
