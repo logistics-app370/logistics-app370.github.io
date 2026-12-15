@@ -518,6 +518,23 @@
   function scanNorm(value) {
     return scanClean(value).toLowerCase().replace(/&/g, ' and ').replace(/['\u2019]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
   }
+  // Plural / singular: "Stamps" and "Stamp", "Pennies" and "Penny", "Boxes" and "Box" count as the same word.
+  function scanStem(w) {
+    if (w.length > 4 && /ies$/.test(w)) return w.slice(0, -3) + 'y';
+    if (w.length > 4 && /(ss|x|ch|sh)es$/.test(w)) return w.slice(0, -2);
+    if (w.length > 3 && /s$/.test(w) && !/ss$/.test(w)) return w.slice(0, -1);
+    return w;
+  }
+  function scanStemNorm(norm) { return norm ? norm.split(' ').map(scanStem).join(' ') : ''; }
+  // How alike two normalised texts are (0 to 1): overlap of their letter pairs. Catches a typo or a missing letter.
+  function scanDice(a, b) {
+    if (a === b) return 1;
+    if (a.length < 2 || b.length < 2) return 0;
+    var pairs = {}, i, hits = 0;
+    for (i = 0; i < a.length - 1; i++) { var p = a.substr(i, 2); pairs[p] = (pairs[p] || 0) + 1; }
+    for (i = 0; i < b.length - 1; i++) { var q = b.substr(i, 2); if (pairs[q] > 0) { pairs[q]--; hits++; } }
+    return 2 * hits / (a.length + b.length - 2);
+  }
   function scanCandidates(text) {
     var raw = scanClean(text);
     var out = [];
@@ -598,6 +615,12 @@
       var byName = items.filter(function (item) { return scanNorm(item.name) === n; });
       if (byName.length) return result(pick(byName), cands[i]);
     }
+    for (i = 0; i < cands.length; i++) {
+      var sn = scanStemNorm(scanNorm(cands[i]));
+      if (!sn || /^itm \d+$/.test(sn)) continue;
+      var byStem = items.filter(function (item) { return scanStemNorm(scanNorm(item.name)) === sn; });
+      if (byStem.length) return result(pick(byStem), cands[i]);
+    }
     // Near matches: every word of the code is in the name, or the whole name is inside the code.
     for (i = 0; i < cands.length; i++) {
       var q = scanNorm(cands[i]);
@@ -607,11 +630,24 @@
         var nm = scanNorm(item.name);
         if (!nm) return false;
         if (words.every(function (w) { return nm.indexOf(w) !== -1; })) return true;
+        var nmStem = scanStemNorm(nm);
+        if (words.length && words.every(function (w) { return nmStem.indexOf(scanStem(w)) !== -1; })) return true;
         return nm.length >= 4 && (' ' + q + ' ').indexOf(' ' + nm + ' ') !== -1;
       });
       if (near.length) {
         return result(near, cands[i]);
       }
+    }
+    // Nothing matched: take a name that is clearly the closest (a typo, a missing letter, a changed ending).
+    for (i = 0; i < cands.length; i++) {
+      var fq = scanStemNorm(scanNorm(cands[i]));
+      if (fq.length < 5 || /^itm \d+$/.test(fq)) continue;
+      var top = null, topScore = 0, second = 0;
+      for (j = 0; j < live.length; j++) {
+        var sc = scanDice(fq, scanStemNorm(scanNorm(live[j].name)));
+        if (sc > topScore) { second = topScore; topScore = sc; top = live[j]; } else if (sc > second) second = sc;
+      }
+      if (top && topScore >= 0.82 && topScore - second >= 0.08) return result([top], cands[i]);
     }
     var best = '';
     for (j = 0; j < cands.length; j++) {
@@ -778,7 +814,7 @@
       app.addEventListener('input', onInput);
       app.addEventListener('change', onChange);
     }
-    if (state.view !== 'scan') stopScan();
+    if (state.view !== 'scan') stopScan(true);
     app.classList.toggle('has-panel', shouldShowPanel());
     app.classList.toggle('toners-view', isTonersView());
     renderHeader();
@@ -2217,7 +2253,7 @@
     });
   }
 
-  var scan = { stream: null, timer: 0, gen: 0, video: null, starting: false, photoBusy: false, hooked: false };
+  var scan = { stream: null, timer: 0, gen: 0, video: null, starting: false, photoBusy: false, hooked: false, warm: null, buf: null };
   function isIOS() {
     var ua = String((typeof navigator !== 'undefined' && navigator.userAgent) || '');
     if (/iPad|iPhone|iPod/.test(ua)) return true;
@@ -2368,7 +2404,7 @@
   // A code was read: open the item, or show the list searched for what the code said.
   function openScannedText(text) {
     var found = matchScan(text, state.items);
-    stopScan();
+    stopScan(true);
     if (found.kind === 'one') {
       showItem(found.item.id);
       toast('Found ' + found.item.name);
@@ -2384,7 +2420,7 @@
     render();
     toast(found.kind === 'many'
       ? found.matches.length + ' items match "' + found.query + '"'
-      : 'Scanned "' + found.query + '". No item matches. Search is filled in.');
+      : 'Not found: ' + found.query + '. Search is filled in.');
     return found;
   }
   // Opens a photo the way Safari shows it (right way up, HEIC included), with a time limit so it can never hang.
@@ -2478,12 +2514,20 @@
       toast(msg + ' Could not read the photo.');
     });
   }
-  function stopScan() {
+  // keepWarm: after a scan, keep the camera on for a short while so the next scan starts at once.
+  function stopScan(keepWarm) {
     scan.gen++;
     scan.starting = false;
     hideOutline();
-    if (scan.stream) scan.stream.getTracks().forEach(function (track) { try { track.stop(); } catch (e) {} });
+    var stream = scan.stream;
     scan.stream = null;
+    if (stream) {
+      if (keepWarm && streamLive(stream)) parkStream(stream);
+      else {
+        releaseWarm();
+        try { stream.getTracks().forEach(function (track) { try { track.stop(); } catch (e) {} }); } catch (e) {}
+      }
+    }
     var video = scan.video || document.getElementById('scan-video');
     scan.video = null;
     if (video) {
@@ -2501,7 +2545,7 @@
   }
   function openCamera() {
     var tries = [
-      { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false },
+      { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } }, audio: false },
       { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
       { video: { facingMode: 'environment' }, audio: false },
       { video: true, audio: false }
@@ -2515,18 +2559,86 @@
     };
     return attempt(0);
   }
-  // Passes over the live picture: the middle (the box on screen) at full camera detail, the whole frame, and a tighter middle.
-  // Cheapest and most likely first (the middle at camera detail, quick reader); the slower searches take the turns in between.
-  // Every camera picture gets one quick look first; when that finds nothing, one slower, wider-searching look at the same picture
-  // (the slower ones take turns: enlarged middle, tight middle, whole frame, smallest middle).
-  var FAST_PASSES = [{ crop: 0.6, cap: 648, fast: true }, { crop: 1, cap: 1280, fast: true }];
-  var HEAVY_PASSES = [{ crop: 0.6, cap: 1000 }, { crop: 0.4, cap: 864 }, { crop: 1, cap: 1280 }, { crop: 0.3, cap: 720 }];
+  // Keeping the camera warm: after a scan the camera stays on for a short while (and is handed back at once when the app is
+  // hidden), so scanning the next label starts instantly instead of waiting for the iPhone to start the camera again.
+  var WARM_MS = 20000;
+  function streamLive(stream) {
+    try { var t = stream && stream.getVideoTracks()[0]; return !!t && t.readyState === 'live'; } catch (e) { return false; }
+  }
+  function releaseWarm() {
+    var w = scan.warm;
+    scan.warm = null;
+    if (!w) return;
+    clearTimeout(w.timer);
+    try { w.stream.getTracks().forEach(function (track) { try { track.stop(); } catch (e) {} }); } catch (e) {}
+  }
+  function parkStream(stream) {
+    releaseWarm();
+    scan.warm = { stream: stream, timer: setTimeout(releaseWarm, WARM_MS) };
+  }
+  function getCamera() {
+    var w = scan.warm;
+    if (w && streamLive(w.stream)) {
+      scan.warm = null;
+      clearTimeout(w.timer);
+      scan.marks.warm = true;
+      return Promise.resolve(w.stream);
+    }
+    releaseWarm();
+    return openCamera();
+  }
+  try { window.addEventListener('pagehide', releaseWarm); } catch (e) {}
+  // Passes over the live picture. Every look uses the full reader (it reads blurred, dim, tilted and turned codes in the same time
+  // as the quick one) on pixels at camera detail, never enlarged: the middle (the box on screen), and the whole picture.
+  // "smooth" averages the noise away and stretches the contrast first: that is what reads a code in dim light.
+  var LOOK_CROP = { crop: 0.6, cap: 4096 };
+  var LOOK_CROP_SMOOTH = { crop: 0.6, cap: 4096, smooth: true };
+  var LOOK_FULL = { crop: 1, cap: 4096 };
+  var LOOK_FULL_SMOOTH = { crop: 1, cap: 4096, smooth: true };
+  // For a small or far code: the middle of the picture, enlarged up to 2x (smoothly) so a code a few pixels wide still has enough detail.
+  var LOOK_TINY = { crop: 0.4, cap: 864, enlarge: true };
+  // How bright the picture is: the brightness that 90 of every 100 sampled pixels stay under (a white label shows as a high value).
+  function lumaP90(id) {
+    var p32 = new Uint32Array(id.data.buffer), n = p32.length, hist = new Uint32Array(256), cnt = 0, i, c = 0;
+    for (i = 0; i < n; i += 61) { var p = p32[i]; hist[((p & 255) + ((p >> 8) & 255) * 2 + ((p >> 16) & 255)) >> 2]++; cnt++; }
+    for (i = 0; i < 256; i++) { c += hist[i]; if (c >= cnt * 0.9) return i; }
+    return 255;
+  }
+  // Gray, 3x3 average (noise down), then stretch the 0.5% to 99.5% brightness range to the full range (dim picture up). In place.
+  function smoothPixels(id) {
+    var w = id.width, h = id.height, N = w * h, p32 = new Uint32Array(id.data.buffer), i, x, y;
+    if (!scan.buf || scan.buf.n !== N) scan.buf = { n: N, a: new Uint8Array(N), t: new Uint16Array(N) };
+    var a = scan.buf.a, t = scan.buf.t;
+    for (i = 0; i < N; i++) { var p = p32[i]; a[i] = ((p & 255) + ((p >> 8) & 255) * 2 + ((p >> 16) & 255)) >> 2; }
+    for (y = 0; y < h; y++) {
+      var r = y * w;
+      t[r] = a[r] * 2 + a[r + 1];
+      for (x = 1; x < w - 1; x++) t[r + x] = a[r + x - 1] + a[r + x] + a[r + x + 1];
+      t[r + w - 1] = a[r + w - 2] + a[r + w - 1] * 2;
+    }
+    for (x = 0; x < w; x++) a[x] = ((t[x] * 2 + t[x + w]) * 7282) >> 16;
+    for (y = 1; y < h - 1; y++) { var o = y * w; for (x = 0; x < w; x++) a[o + x] = ((t[o - w + x] + t[o + x] + t[o + w + x]) * 7282) >> 16; }
+    var lr = (h - 1) * w;
+    for (x = 0; x < w; x++) a[lr + x] = ((t[lr - w + x] + t[lr + x] * 2) * 7282) >> 16;
+    var hist = new Uint32Array(256), c = 0, mn = 0, mx = 255;
+    for (i = 0; i < N; i++) hist[a[i]]++;
+    for (i = 0; i < 256; i++) { c += hist[i]; if (c >= N * 0.005) { mn = i; break; } }
+    c = 0;
+    for (i = 0; i < 256; i++) { c += hist[i]; if (c >= N * 0.995) { mx = i; break; } }
+    if (mx - mn < 16) mx = Math.min(255, mn + 16);
+    var lut = new Uint32Array(256), k = 255 / (mx - mn);
+    for (i = 0; i < 256; i++) { var v = Math.max(0, Math.min(255, Math.round((i - mn) * k))); lut[i] = (0xff000000 | (v << 16) | (v << 8) | v) >>> 0; }
+    for (i = 0; i < N; i++) p32[i] = lut[a[i]];
+    return id;
+  }
   function framePixels(video, canvas, pass) {
     var vw = video.videoWidth, vh = video.videoHeight;
     var side = Math.min(vw, vh) * pass.crop;
     var sw = pass.crop === 1 ? vw : Math.round(side);
     var sh = pass.crop === 1 ? vh : Math.round(side);
-    return grab(canvas, video, Math.round((vw - sw) / 2), Math.round((vh - sh) / 2), sw, sh, pass.cap, pass.crop < 1);
+    var id = grab(canvas, video, Math.round((vw - sw) / 2), Math.round((vh - sh) / 2), sw, sh, pass.cap, !!pass.enlarge);
+    framePixels.p90 = pass.crop < 1 ? lumaP90(id) : -1;
+    return pass.smooth ? smoothPixels(id) : id;
   }
   // The outline: a green rounded shape over the code, drawn in an SVG laid exactly over the video (taps pass through it).
   function videoToScreen(video, vx, vy) {
@@ -2642,7 +2754,7 @@
     scan.starting = true;
     scan.video = videoNow;
     scan.marks = { start: performance.now() };
-    openCamera().then(function (stream) {
+    getCamera().then(function (stream) {
       var video = document.getElementById('scan-video');
       if (gen !== scan.gen || state.view !== 'scan' || !video) {
         stream.getTracks().forEach(function (track) { track.stop(); });
@@ -2675,7 +2787,7 @@
         });
       } catch (e2) {}
       var canvas = document.createElement('canvas');
-      var count = 0, fails = 0, hinted = false, started = Date.now(), opened = false;
+      var count = 0, fails = 0, hinted = false, started = Date.now(), opened = false, dk = 0;
       // One look at a time, back to back: wait for the next camera picture, read it, and go again straight away.
       var nextFrame = function (fn) {
         var done = false;
@@ -2692,19 +2804,20 @@
         }
         if (!(count % 24)) sizeReticle(video);
         if (!scan.marks.frame) scan.marks.frame = performance.now();
-        var heavyPass = HEAVY_PASSES[count % HEAVY_PASSES.length];
-        count++;
+        var n = count++;
+        var dark = dk >= 4;
+        // At most two looks per camera picture, the second only when the first found nothing. Bright light: the middle, then the whole
+        // picture or the smoothed middle in turn. Dim light: the smoothed middle first.
+        var plan = dark ? [LOOK_CROP_SMOOTH, [LOOK_FULL_SMOOTH, LOOK_CROP, LOOK_FULL_SMOOTH, LOOK_TINY][n % 4]] : [LOOK_CROP, [LOOK_FULL, LOOK_CROP_SMOOTH, LOOK_FULL, LOOK_TINY][n % 4]];
         var tryPass = function (pass) {
           var pixels = null, look = null;
           try { pixels = framePixels(video, canvas, pass); look = grab.last; } catch (e5) { if (++fails === 8) scanProblem('camera picture', e5); return Promise.resolve(null); }
-          return decodeDetailed(pixels, false, pass.fast ? ZX_FAST : ZX_OPTIONS).then(function (hit) { return hit && hit.text ? { hit: hit, look: look } : null; });
+          if (framePixels.p90 >= 0) dk = Math.max(0, Math.min(12, dk + (framePixels.p90 < 120 ? 1 : -1)));
+          return decodeDetailed(pixels, false, ZX_OPTIONS).then(function (hit) { return hit && hit.text ? { hit: hit, look: look } : null; });
         };
-        var chain = tryPass(FAST_PASSES[0]);
-        FAST_PASSES.slice(1).concat([heavyPass]).forEach(function (p) {
-          chain = chain.then(function (got) {
-            if (got || gen !== scan.gen || state.view !== 'scan' || opened) return got;
-            return tryPass(p);
-          });
+        var chain = tryPass(plan[0]).then(function (got) {
+          if (got || gen !== scan.gen || state.view !== 'scan' || opened) return got;
+          return tryPass(plan[1]);
         });
         chain.then(function (got) {
           if (gen !== scan.gen || state.view !== 'scan' || opened) return;
@@ -2718,7 +2831,7 @@
             var shown = false;
             try { shown = showOutline(video, pts); } catch (e9) { shown = false; }
             // Show the outline for a moment, then open the item.
-            if (shown) setTimeout(function () { if (gen === scan.gen && state.view === 'scan') openScannedText(hit.text); }, 160);
+            if (shown) setTimeout(function () { if (gen === scan.gen && state.view === 'scan') openScannedText(hit.text); }, 110);
             else openScannedText(hit.text);
             return;
           }
