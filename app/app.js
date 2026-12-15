@@ -776,7 +776,7 @@
     var toastEl = document.getElementById('toast');
     toastEl.hidden = !state.toast;
     toastEl.textContent = state.toast || '';
-    if (state.view === 'scan') setTimeout(startScan, 40);
+    if (state.view === 'scan') { hookScanScreen(); setTimeout(startScan, 40); }
   }
   function subtitle() {
     if (state.loading) return 'Loading the shelf…';
@@ -2103,6 +2103,7 @@
     render();
   }
   function refresh() {
+    if (state.view === 'scan') { load(); return; }
     state.loading = true;
     render();
     load();
@@ -2116,16 +2117,16 @@
       state.error = '';
       applyBootstrap(res);
       persistBootCache();
-      if (wasLoading || before !== itemsSig()) render();
+      if (wasLoading || (before !== itemsSig() && state.view !== 'scan')) render();
     }).catch(function (err) {
       state.loading = false;
       if (!state.items.length) state.error = err.message || String(err);
       else toast(err.message || String(err));
-      render();
+      if (!(state.view === 'scan' && state.items.length)) render();
     });
   }
 
-  var scan = { stream: null, timer: 0, gen: 0, video: null, starting: false };
+  var scan = { stream: null, timer: 0, gen: 0, video: null, starting: false, photoBusy: false, hooked: false };
   function isIOS() {
     var ua = String((typeof navigator !== 'undefined' && navigator.userAgent) || '');
     if (/iPad|iPhone|iPod/.test(ua)) return true;
@@ -2174,46 +2175,90 @@
         btn.textContent = 'Take a photo of the label';
       }
     }
-    if (mode === 'live') setScanHelp('Hold the phone about 6 to 12 inches from the label and keep the code inside the box.', '');
+    if (mode === 'live') setScanHelp('Point the camera at the code on the label, about 8 to 12 inches away, and keep it inside the box.', '');
     else setScanHelp('The live camera is not available here. Take a photo of the label instead.', '');
   }
-  // Reads one QR code from pixels. Returns the raw text in the code, or ''.
-  function decodeQrImageData(imageData, both) {
+  function errText(err) {
+    var t = err && (err.message || err.name) ? String(err.message || err.name) : String(err || 'unknown error');
+    return t.length > 140 ? t.slice(0, 140) + '…' : t;
+  }
+  // Something went wrong while scanning: say so on screen, never fail silently.
+  function scanProblem(where, err) {
+    var msg = 'Scanner problem (' + where + '): ' + errText(err);
+    try { console.warn(msg); } catch (e) {}
+    if (state.view === 'scan') setScanHelp(null, msg);
+    return msg;
+  }
+
+  // The decoder: ZXing (WebAssembly, self-hosted as zxing-reader.js + zxing_reader.wasm). jsQR stays as a backup.
+  var zx = { promise: null, ready: false, failed: '' };
+  function zxingReady() {
+    if (zx.promise) return zx.promise;
+    zx.promise = new Promise(function (resolve) {
+      var done = false;
+      var finish = function (ok, why) {
+        if (done) return;
+        done = true;
+        zx.ready = !!ok;
+        if (!ok) zx.failed = why || 'not available';
+        resolve(!!ok);
+      };
+      setTimeout(function () { finish(false, 'timed out loading'); }, 15000);
+      try {
+        if (typeof ZXingWASM === 'undefined' || !ZXingWASM || typeof ZXingWASM.prepareZXingModule !== 'function') { finish(false, 'zxing-reader.js not loaded'); return; }
+        if (typeof WebAssembly === 'undefined') { finish(false, 'WebAssembly not available'); return; }
+        var wasmUrl = new URL('zxing_reader.wasm', document.baseURI).href;
+        Promise.resolve(ZXingWASM.prepareZXingModule({
+          overrides: { locateFile: function (p, prefix) { return /\.wasm$/.test(p) ? wasmUrl : (prefix || '') + p; } },
+          fireImmediately: true
+        })).then(function () { finish(true); }, function (e) { finish(false, errText(e)); });
+      } catch (e) { finish(false, errText(e)); }
+    });
+    return zx.promise;
+  }
+  // For checks and support: which reader is in use.
+  try { window.LogisticsScanInfo = function () { return { decoder: zx.ready ? 'zxing' : (typeof jsQR === 'function' ? 'jsqr' : 'none'), failed: zx.failed }; }; } catch (e) {}
+  var ZX_OPTIONS = { formats: ['QRCode'], tryHarder: true, tryRotate: true, tryInvert: true, tryDownscale: true, maxNumberOfSymbols: 1 };
+  function jsqrDecode(imageData, both) {
     if (typeof jsQR !== 'function' || !imageData) return '';
     var code = jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: both ? 'attemptBoth' : 'dontInvert' });
     return code && code.data ? String(code.data) : '';
   }
-  function decodeQrFromCanvas(canvas, both) {
-    if (!canvas || !canvas.getContext) return '';
-    var ctx = canvas.getContext('2d', { willReadFrequently: true });
-    return decodeQrImageData(ctx.getImageData(0, 0, canvas.width, canvas.height), both);
-  }
-  function paintAndDecode(canvas, source, maxSide, both) {
-    var width = source.width || source.videoWidth || 0;
-    var height = source.height || source.videoHeight || 0;
-    if (!width || !height) return '';
-    var scale = Math.min(1, maxSide / Math.max(width, height));
-    var w = Math.max(1, Math.round(width * scale));
-    var h = Math.max(1, Math.round(height * scale));
-    canvas.width = w;
-    canvas.height = h;
-    var ctx = canvas.getContext('2d', { willReadFrequently: true });
-    ctx.drawImage(source, 0, 0, w, h);
-    return decodeQrFromCanvas(canvas, both);
-  }
-  function loadImageBitmap(file) {
-    if (typeof createImageBitmap === 'function') {
-      return createImageBitmap(file, { imageOrientation: 'from-image' }).catch(function () {
-        return createImageBitmap(file);
+  // Reads one QR code from pixels. Resolves to the text in the code, or ''.
+  function decodePixels(imageData, both) {
+    if (!imageData) return Promise.resolve('');
+    if (zx.ready) {
+      return Promise.resolve(ZXingWASM.readBarcodes(imageData, ZX_OPTIONS)).then(function (results) {
+        for (var i = 0; results && i < results.length; i++) {
+          if (results[i] && results[i].isValid !== false && results[i].text) return String(results[i].text);
+        }
+        return '';
       });
     }
-    return new Promise(function (resolve, reject) {
-      var url = URL.createObjectURL(file);
-      var img = new Image();
-      img.onload = function () { URL.revokeObjectURL(url); resolve(img); };
-      img.onerror = function () { URL.revokeObjectURL(url); reject(new Error('image')); };
-      img.src = url;
-    });
+    return Promise.resolve(jsqrDecode(imageData, both));
+  }
+  function decoderAvailable() {
+    return zx.ready || typeof jsQR === 'function' || (typeof ZXingWASM !== 'undefined' && !zx.failed);
+  }
+  // Draws part of a picture onto a small canvas (iPhone canvases fail quietly when very large) and reads it.
+  var MAX_CANVAS_PIXELS = 4200000;
+  function grab(canvas, source, sx, sy, sw, sh, maxSide, enlarge) {
+    // Tiny codes read better when the middle is enlarged up to 2x (smoothly), so small labels at a distance still work.
+    var scale = Math.min(enlarge ? 2 : 1, maxSide / Math.max(sw, sh));
+    var w = Math.max(1, Math.round(sw * scale));
+    var h = Math.max(1, Math.round(sh * scale));
+    if (w * h > MAX_CANVAS_PIXELS) {
+      var k = Math.sqrt(MAX_CANVAS_PIXELS / (w * h));
+      w = Math.max(1, Math.floor(w * k));
+      h = Math.max(1, Math.floor(h * k));
+    }
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
+    var ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.imageSmoothingEnabled = true;
+    try { ctx.imageSmoothingQuality = 'high'; } catch (e) {}
+    ctx.drawImage(source, sx, sy, sw, sh, 0, 0, w, h);
+    return ctx.getImageData(0, 0, w, h);
   }
   // A code was read: open the item, or show the list searched for what the code said.
   function openScannedText(text) {
@@ -2237,34 +2282,103 @@
       : 'Scanned "' + found.query + '". No item matches. Search is filled in.');
     return found;
   }
+  // Opens a photo the way Safari shows it (right way up, HEIC included), with a time limit so it can never hang.
+  function loadPhoto(file) {
+    return new Promise(function (resolve, reject) {
+      var url = '';
+      var settled = false;
+      var timer = setTimeout(function () { if (!settled) { settled = true; if (url) URL.revokeObjectURL(url); reject(new Error('the photo took too long to open')); } }, 20000);
+      var fallback = function (why) {
+        if (typeof createImageBitmap !== 'function') { settled = true; clearTimeout(timer); reject(new Error(why)); return; }
+        createImageBitmap(file).then(function (bmp) {
+          if (settled) return;
+          settled = true; clearTimeout(timer);
+          resolve({ source: bmp, width: bmp.width, height: bmp.height, done: function () { try { bmp.close(); } catch (e) {} } });
+        }, function (e) { if (!settled) { settled = true; clearTimeout(timer); reject(new Error(why + '; ' + errText(e))); } });
+      };
+      try {
+        url = URL.createObjectURL(file);
+        var img = new Image();
+        img.onload = function () {
+          if (settled) return;
+          var w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+          if (!w || !h) { URL.revokeObjectURL(url); fallback('the photo has no size'); return; }
+          settled = true; clearTimeout(timer);
+          resolve({ source: img, width: w, height: h, done: function () { URL.revokeObjectURL(url); } });
+        };
+        img.onerror = function () { if (url) URL.revokeObjectURL(url); if (!settled) fallback('the photo could not be opened'); };
+        img.src = url;
+      } catch (e) { fallback(errText(e)); }
+    });
+  }
+  // Ways to look at a photo: whole at two sizes, the middle, then overlapping pieces (a small code on a wide label).
+  function photoPasses(w, h) {
+    var list = [
+      { x: 0, y: 0, w: w, h: h, max: 1280 },
+      { x: 0, y: 0, w: w, h: h, max: 2048 },
+      { x: w * 0.2, y: h * 0.2, w: w * 0.6, h: h * 0.6, max: 1400 }
+    ];
+    var f = 0.5, steps = [0, 0.25, 0.5];
+    for (var yi = 0; yi < steps.length; yi++) for (var xi = 0; xi < steps.length; xi++) {
+      list.push({ x: w * steps[xi], y: h * steps[yi], w: w * f, h: h * f, max: 1280 });
+    }
+    list.push({ x: 0, y: 0, w: w, h: h, max: 800 });
+    list.push({ x: w * 0.3, y: h * 0.3, w: w * 0.4, h: h * 0.4, max: 1200 });
+    return list.map(function (p) { return { x: Math.round(p.x), y: Math.round(p.y), w: Math.max(1, Math.round(p.w)), h: Math.max(1, Math.round(p.h)), max: p.max }; });
+  }
+  function readPhoto(file) {
+    var canvas = document.createElement('canvas');
+    var photo = null;
+    return Promise.all([loadPhoto(file), zxingReady()]).then(function (got) {
+      photo = got[0];
+      if (!zx.ready && typeof jsQR !== 'function') throw new Error('the code reader did not load (' + (zx.failed || 'unknown') + ')');
+      var passes = photoPasses(photo.width, photo.height);
+      var i = 0;
+      var next = function () {
+        if (i >= passes.length) return '';
+        var p = passes[i++];
+        return new Promise(function (r) { setTimeout(r, 0); }).then(function () {
+          return decodePixels(grab(canvas, photo.source, p.x, p.y, p.w, p.h, p.max), true);
+        }).then(function (text) { return text || next(); });
+      };
+      return next();
+    }).then(function (text) {
+      if (photo) photo.done();
+      canvas.width = 0; canvas.height = 0;
+      return text;
+    }, function (e) {
+      if (photo) photo.done();
+      canvas.width = 0; canvas.height = 0;
+      throw e;
+    });
+  }
   function handleScanPhoto(input) {
     var file = input && input.files && input.files[0];
     try { input.value = ''; } catch (err) {}
     if (!file) return;
-    if (typeof jsQR !== 'function') {
-      setScanHelp(null, 'The in-app scanner did not load. Use the iPhone Camera app on a printed label, or search by name.');
-      return;
-    }
+    scan.photoBusy = true;
+    stopScan();
+    setScanMode('photo');
     setScanHelp('Reading the label…', '');
-    loadImageBitmap(file).then(function (bitmap) {
-      var canvas = document.getElementById('scan-canvas') || document.createElement('canvas');
-      // A sharp still has far more pixels than a code needs; try several sizes because a very large image can fail where a smaller one reads.
-      var text = '';
-      var sizes = [1200, 1600, 900, 2000, 700, 2400, 500];
-      for (var si = 0; si < sizes.length && !text; si++) text = paintAndDecode(canvas, bitmap, sizes[si], true);
-      if (bitmap && bitmap.close) bitmap.close();
+    toast('Reading the label…');
+    readPhoto(file).then(function (text) {
+      scan.photoBusy = false;
       if (text) { openScannedText(text); return; }
-      setScanHelp('Take another photo of the label.', 'Could not read a label in that photo. Try a closer, well-lit shot.');
-    }).catch(function () {
-      setScanHelp('Take another photo of the label.', 'Could not open that photo. Try taking it again.');
+      var msg = 'Could not find a code in that photo. Try again a little closer, with the code sharp and filling more of the picture.';
+      setScanHelp('Take another photo of the label.', msg);
+      toast(msg);
+    }).catch(function (e) {
+      scan.photoBusy = false;
+      var msg = scanProblem('photo', e);
+      toast(msg + ' Could not read the photo.');
     });
   }
   function stopScan() {
     scan.gen++;
     scan.starting = false;
-    if (scan.timer) cancelAnimationFrame(scan.timer);
+    if (scan.timer) clearTimeout(scan.timer);
     scan.timer = 0;
-    if (scan.stream) scan.stream.getTracks().forEach(function (track) { track.stop(); });
+    if (scan.stream) scan.stream.getTracks().forEach(function (track) { try { track.stop(); } catch (e) {} });
     scan.stream = null;
     var video = scan.video || document.getElementById('scan-video');
     scan.video = null;
@@ -2279,11 +2393,11 @@
     }
     if (name === 'NotFoundError' || name === 'DevicesNotFoundError') return 'No camera was found. Take a photo of the label instead.';
     if (name === 'NotReadableError' || name === 'TrackStartError') return 'The camera is busy in another app. Close it, or take a photo of the label.';
-    return 'The live camera did not start. Take a photo of the label instead.';
+    return 'The live camera did not start (' + errText(err) + '). Take a photo of the label instead.';
   }
   function openCamera() {
     var tries = [
-      { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } }, audio: false },
+      { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false },
       { video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false },
       { video: { facingMode: 'environment' }, audio: false },
       { video: true, audio: false }
@@ -2297,25 +2411,17 @@
     };
     return attempt(0);
   }
-  // Passes over the live picture. The code is small in a wide frame, so most passes look at the middle at full camera resolution
-  // (one video pixel per canvas pixel); some look at the whole frame at two sizes. The slow full-size pass runs rarely.
+  // Passes over the live picture: the middle (the box on screen) at full camera detail, the whole frame, and a tighter middle.
   var SCAN_PASSES = [
-    { crop: 0.6, cap: 720 }, { crop: 1, cap: 960 }, { crop: 0.6, cap: 720 }, { crop: 0.9, cap: 1000 },
-    { crop: 0.6, cap: 720 }, { crop: 1, cap: 960 }, { crop: 0.6, cap: 720 }, { crop: 1, cap: 1920, both: true }
+    { crop: 0.6, cap: 1000 }, { crop: 1, cap: 1280 }, { crop: 0.4, cap: 864 }, { crop: 0.6, cap: 1000 }, { crop: 0.3, cap: 720 }, { crop: 1, cap: 1280 }
   ];
-  function scanFramePass(video, canvas, ctx, pass) {
+  function framePixels(video, canvas, pass) {
     var vw = video.videoWidth, vh = video.videoHeight;
     var side = Math.min(vw, vh) * pass.crop;
     var sw = pass.crop === 1 ? vw : Math.round(side);
     var sh = pass.crop === 1 ? vh : Math.round(side);
-    var sx = Math.round((vw - sw) / 2), sy = Math.round((vh - sh) / 2);
-    var scale = Math.min(1, pass.cap / Math.max(sw, sh));
-    canvas.width = Math.max(1, Math.round(sw * scale));
-    canvas.height = Math.max(1, Math.round(sh * scale));
-    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
-    return decodeQrImageData(ctx.getImageData(0, 0, canvas.width, canvas.height), !!pass.both);
+    return grab(canvas, video, Math.round((vw - sw) / 2), Math.round((vh - sh) / 2), sw, sh, pass.cap, pass.crop < 1);
   }
-  // The box on screen is the middle part the scanner reads at full resolution.
   function sizeReticle(video) {
     var box = document.getElementById('scan-reticle');
     if (!box || !video || !video.clientWidth) return;
@@ -2323,14 +2429,44 @@
     box.style.width = side + 'px';
     box.style.height = side + 'px';
   }
+  // Hooks that keep working even when the screen is redrawn while the iPhone camera sheet is open.
+  function hookScanScreen() {
+    zxingReady();
+    ['scan-photo', 'scan-library'].forEach(function (id) {
+      var input = document.getElementById(id);
+      if (!input || input.__scanHooked) return;
+      input.__scanHooked = true;
+      // Listen on the input itself: a change on an input that a redraw removed never reaches the page.
+      input.addEventListener('change', function (event) { event.stopPropagation(); handleScanPhoto(input); });
+      var label = document.querySelector('label[for="' + id + '"]');
+      // Let go of the live camera before the photo screen opens; the iPhone gives the camera to one user at a time.
+      if (label) label.addEventListener('click', function () {
+        if (scan.stream || scan.starting) stopScan();
+        setTimeout(function () { if (state.view === 'scan' && !document.hidden && !scan.photoBusy) startScan(); }, 1500);
+      });
+    });
+    if (scan.hooked) return;
+    scan.hooked = true;
+    document.addEventListener('visibilitychange', function () {
+      if (state.view !== 'scan') return;
+      if (document.hidden) { stopScan(); return; }
+      setTimeout(function () { if (state.view === 'scan' && !scan.photoBusy && !document.hidden) startScan(); }, 700);
+    });
+    window.addEventListener('unhandledrejection', function (event) {
+      if (state.view === 'scan') scanProblem('unexpected', event && event.reason);
+    });
+  }
   function startScan() {
     var err = document.getElementById('scan-error');
-    if (!err && !document.getElementById('scan-photo')) return;
-    if (typeof jsQR !== 'function') {
+    if (!err || !document.getElementById('scan-photo')) return;
+    hookScanScreen();
+    zxingReady();
+    if (!decoderAvailable()) {
       setScanMode('photo');
-      setScanHelp('Take a photo of the label, or search by name.', 'The in-app scanner did not load. Printed labels still open in the iPhone Camera app.');
+      setScanHelp('Search by name, or point the iPhone Camera app at the label.', 'The in-app code reader did not load (' + (zx.failed || 'unknown') + ').');
       return;
     }
+    if (scan.photoBusy) return;
     if (!canUseLiveCamera()) {
       setScanMode('photo');
       return;
@@ -2344,8 +2480,7 @@
     scan.video = videoNow;
     openCamera().then(function (stream) {
       var video = document.getElementById('scan-video');
-      var canvas = document.getElementById('scan-canvas');
-      if (gen !== scan.gen || state.view !== 'scan' || !video || !canvas) {
+      if (gen !== scan.gen || state.view !== 'scan' || !video) {
         stream.getTracks().forEach(function (track) { track.stop(); });
         return;
       }
@@ -2360,49 +2495,51 @@
       video.srcObject = stream;
       var play = video.play();
       if (play && play.catch) play.catch(function () {});
-      var ctx = canvas.getContext('2d', { willReadFrequently: true });
-      // Keep the camera sharp as the phone moves, where the browser allows it.
+      var track = null;
       try {
-        var track = stream.getVideoTracks()[0];
+        track = stream.getVideoTracks()[0];
         var caps = track && track.getCapabilities ? track.getCapabilities() : null;
-        if (caps && caps.focusMode && caps.focusMode.indexOf('continuous') !== -1) track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(function () {});
+        var adv = {};
+        if (caps && caps.focusMode && caps.focusMode.indexOf('continuous') !== -1) adv.focusMode = 'continuous';
+        // iPhone Pro cameras cannot focus closer than about 8 inches; a little zoom lets the phone stay far enough back to stay sharp.
+        if (caps && caps.zoom && typeof caps.zoom.max === 'number' && caps.zoom.max >= 2 && (caps.zoom.min || 1) <= 2) adv.zoom = 2;
+        if (Object.keys(adv).length) track.applyConstraints({ advanced: [adv] }).catch(function () {});
+        // The camera stops when the iPhone takes it back (a call, the photo screen); start again if still scanning.
+        if (track) track.addEventListener('ended', function () {
+          if (gen === scan.gen && state.view === 'scan' && !document.hidden) { stopScan(); setTimeout(startScan, 300); }
+        });
       } catch (e2) {}
-      var detector = null;
-      try {
-        if (typeof BarcodeDetector === 'function') detector = new BarcodeDetector({ formats: ['qr_code'] });
-      } catch (e3) { detector = null; }
-      var last = 0, busy = false, count = 0, hinted = false, started = Date.now();
-      var tick = function (now) {
+      var canvas = document.createElement('canvas');
+      var count = 0, frames = 0, fails = 0, hinted = false, started = Date.now();
+      var loop = function () {
+        scan.timer = 0;
         if (gen !== scan.gen || state.view !== 'scan') return;
-        scan.timer = requestAnimationFrame(tick);
-        if (busy) return;
-        if (now && now - last < 60) return;
-        last = now || 0;
-        if (!(video.readyState >= 2 && video.videoWidth)) return;
-        if (!(count % 16)) sizeReticle(video);
-        var pass = count++;
-        var finish = function (text) {
-          busy = false;
-          if (gen !== scan.gen || state.view !== 'scan') return;
-          if (text) { openScannedText(text); return; }
-          if (!hinted && Date.now() - started > 8000) {
-            hinted = true;
-            setScanHelp('Still looking. Move a little closer or farther, keep the code inside the box, or take a photo of the label.', '');
-          }
-        };
-        busy = true;
-        if (detector && pass % 2 === 0) {
-          detector.detect(video).then(function (codes) {
-            finish(codes && codes[0] && codes[0].rawValue ? String(codes[0].rawValue) : '');
-          }, function () { detector = null; finish(''); });
+        if (!(video.readyState >= 2 && video.videoWidth)) {
+          if (!hinted && Date.now() - started > 6000) { hinted = true; setScanHelp(null, 'The camera picture has not started. Take a photo of the label instead.'); }
+          scan.timer = setTimeout(loop, 120);
           return;
         }
-        var text = '';
-        try { text = scanFramePass(video, canvas, ctx, SCAN_PASSES[pass % SCAN_PASSES.length]); } catch (e4) { text = ''; }
-        finish(text);
+        if (!(count % 12)) sizeReticle(video);
+        var pass = SCAN_PASSES[count++ % SCAN_PASSES.length];
+        var pixels = null;
+        try { pixels = framePixels(video, canvas, pass); } catch (e5) { pixels = null; if (++fails === 8) scanProblem('camera picture', e5); }
+        decodePixels(pixels, false).then(function (text) {
+          frames++;
+          if (gen !== scan.gen || state.view !== 'scan') return;
+          if (text) { openScannedText(text); return; }
+          if (!hinted && Date.now() - started > 9000) {
+            hinted = true;
+            setScanHelp('Still looking. Hold steady about 8 to 12 inches away with the code inside the box, or take a photo of the label.', '');
+          }
+          scan.timer = setTimeout(loop, 40);
+        }, function (e6) {
+          if (gen !== scan.gen || state.view !== 'scan') return;
+          if (++fails === 8) scanProblem('reading', e6);
+          scan.timer = setTimeout(loop, 120);
+        });
       };
       sizeReticle(video);
-      scan.timer = requestAnimationFrame(tick);
+      scan.timer = setTimeout(loop, 60);
     }).catch(function (e) {
       if (gen !== scan.gen) return;
       scan.starting = false;

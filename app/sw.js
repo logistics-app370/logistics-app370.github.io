@@ -1,11 +1,12 @@
 /* Logistics app shell cache. Only same-origin GET files are cached.
    The data line (script.google.com) is never intercepted or cached. */
 'use strict';
-var VERSION = 'fa41fae044';
+var VERSION = '7967e4e44b';
 var CACHE = 'logistics-app-' + VERSION;
 var SHELL = [
   './', './index.html', './shell.css', './app.css', './app.js', './libs.js', './api.js', './boot.js',
-  './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png', './favicon-32.png'
+  './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png', './favicon-32.png',
+  './zxing-reader.js', './zxing_reader.wasm'
 ];
 
 self.addEventListener('install', function (event) {
