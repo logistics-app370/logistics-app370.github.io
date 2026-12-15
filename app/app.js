@@ -747,6 +747,20 @@
       '.scan-stage .scan-video{margin:0;}',
       '.scan-reticle{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);border:3px solid rgba(255,255,255,.9);border-radius:14px;box-shadow:0 0 0 999px rgba(0,0,0,.28);pointer-events:none;}',
       '.scan-reticle[hidden]{display:none;}',
+      '.scan-reticle{transition:opacity .15s;}',
+      '.scan-reticle.faded{opacity:0;}',
+      '.scan-outline{position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none;overflow:hidden;}',
+      '.scan-outline[hidden]{display:none;}',
+      '.scan-outline path{fill:rgba(46,230,110,.2);stroke:#2ee66e;stroke-width:4;stroke-linejoin:round;}',
+      '.scan-outline.hit path{animation:scanflash .18s ease-out;}',
+      '.order-line{margin:0 0 14px;padding:0 0 12px;border-bottom:1px solid var(--line);}',
+      '.order-qty-label{display:block;margin:10px 0 6px;font-size:14px;color:var(--muted);}',
+      '.order-line .url-row input{font-size:18px;}',
+      '.ordered-note{margin:6px 0;font-weight:600;}',
+      '.receive-or{margin:16px 0 8px;text-align:center;color:var(--muted);font-size:14px;}',
+      '.order-other-btn{margin:0 0 12px;}',
+      '#order-pick-list{max-height:50vh;overflow:auto;}',
+      '@keyframes scanflash{from{stroke-width:10;fill:rgba(46,230,110,.5);}to{stroke-width:4;fill:rgba(46,230,110,.2);}}',
       '.scan-search-btn{margin-top:12px;}',
       '.scan-photo-input{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);border:0;}',
       'label.scan-photo-btn{display:flex;align-items:center;justify-content:center;margin-top:12px;text-align:center;cursor:pointer;box-sizing:border-box;}'
@@ -776,7 +790,7 @@
     var toastEl = document.getElementById('toast');
     toastEl.hidden = !state.toast;
     toastEl.textContent = state.toast || '';
-    if (state.view === 'scan') { hookScanScreen(); setTimeout(startScan, 40); }
+    if (state.view === 'scan') { hookScanScreen(); startScan(); }
   }
   function subtitle() {
     if (state.loading) return 'Loading the shelf…';
@@ -973,6 +987,7 @@
       '<p class="counted-line counted-line-full">' + esc(formatCountedFull(item)) + '</p>' +
       '<button class="primary full" data-action="count-one" data-id="' + esc(item.id) + '">Count this item</button>' +
       sameButtonHtml(item, 'detail') +
+      (item.archived ? '' : (item.status === 'Ordered' ? '<p class="ordered-note">' + esc(orderedNote(item)) + '</p><button class="secondary full" data-action="receive-open" data-id="' + esc(item.id) + '">Mark received</button>' : '<button class="secondary full" data-action="order-item" data-id="' + esc(item.id) + '">Mark ordered</button>')) +
       (contentsNote(item) ? '' : '<p class="hint">Add what is inside, like 5 boxes per case, when you edit the item if you want that reminder.</p>') +
       renderThreshold(item) +
       (item.reorderDisplay ? '<p>Reorder quantity ' + esc(item.reorderDisplay) + '</p>' : '') +
@@ -1090,9 +1105,9 @@
     var need = state.items.filter(needsReorder);
     var ordered = state.items.filter(function (item) { return !item.archived && item.status === 'Ordered'; });
     if (!need.length && !ordered.length) {
-      return '<div class="card"><h2>Nothing to reorder</h2><p>After the first count, set a reorder point on items that should show up here when they run low. Uncounted items stay off this list.</p></div>';
+      return '<div class="card"><h2>Nothing to reorder</h2><p>After the first count, set a reorder point on items that should show up here when they run low. Uncounted items stay off this list.</p><button class="secondary full order-other-btn" data-action="order-pick-open">Mark an item ordered</button></div>';
     }
-    var html = '<div class="reorder-layout"><div class="reorder-need"><h2 class="group-title desk-only">Needs reorder</h2>';
+    var html = '<div class="reorder-layout"><div class="reorder-need"><h2 class="group-title desk-only">Needs reorder</h2><button class="secondary full order-other-btn" data-action="order-pick-open">Mark another item ordered</button>';
     if (!need.length) html += '<div class="reorder-empty desk-only">Nothing needs reordering right now.</div>';
     var groups = {};
     need.forEach(function (item) {
@@ -1123,7 +1138,7 @@
     if (ordered.length) {
       html += '<h2 class="group-title">Waiting to arrive</h2>';
       ordered.forEach(function (item) {
-        html += '<article class="card"><span class="badge ordered">Ordered</span><h3>' + esc(item.name) + '</h3><p>' + esc(item.orderedDate || '') + (item.orderedQty != null ? ' · ' + esc(formatCount(item.orderedQty, item)) : '') + '</p><button class="primary full" data-action="receive-open" data-id="' + esc(item.id) + '">Mark received</button></article>';
+        html += '<article class="card"><span class="badge ordered">Ordered</span><h3>' + esc(item.name) + '</h3><p>' + (item.orderedQty != null ? '<strong>' + esc(formatCount(item.orderedQty, item)) + '</strong> ordered' : 'Ordered') + (item.orderedDate ? ' · ' + esc(item.orderedDate) : '') + '</p><button class="primary full" data-action="receive-open" data-id="' + esc(item.id) + '">Mark received</button></article>';
       });
     } else {
       html += '<h2 class="group-title desk-only">Waiting to arrive</h2><div class="reorder-empty desk-only">No orders waiting to arrive.</div>';
@@ -1182,7 +1197,7 @@
   }
   function renderScan() {
     return '<div class="card scan-card">' +
-      '<div class="scan-stage"><video id="scan-video" class="scan-video" playsinline muted autoplay hidden></video><div class="scan-reticle" id="scan-reticle" aria-hidden="true" hidden></div></div>' +
+      '<div class="scan-stage"><video id="scan-video" class="scan-video" playsinline muted autoplay hidden></video><div class="scan-reticle" id="scan-reticle" aria-hidden="true" hidden></div><svg id="scan-outline" class="scan-outline" aria-hidden="true" focusable="false" hidden><path id="scan-outline-path" d=""></path></svg></div>' +
       '<canvas id="scan-canvas" hidden></canvas>' +
       '<p id="scan-help">The live camera is not always available here. Take a photo of the label instead.</p>' +
       '<p class="error-text" id="scan-error"></p>' +
@@ -1259,6 +1274,7 @@
     if (overlay.type === 'filter-menu') body = filterMenuHtml();
     else if (overlay.type === 'picker') body = pickerHtml(overlay);
     else if (overlay.type === 'order') body = orderSheet(overlay);
+    else if (overlay.type === 'order-pick') body = orderPickSheet(overlay);
     else if (overlay.type === 'receive') body = receiveSheet(overlay);
     else if (overlay.type === 'confirm') body = '<h2>' + esc(overlay.title) + '</h2><p>' + esc(overlay.body) + '</p><button class="primary full" data-action="confirm-yes">' + esc(overlay.confirmLabel || 'Confirm') + '</button><button class="ghost full" data-action="close-overlay">Cancel</button>';
     else if (overlay.type === 'vendor') body = vendorSheet(overlay);
@@ -1278,20 +1294,54 @@
     }
     return '<h2>' + esc(overlay.title) + '</h2>' + rows + extra;
   }
+  function orderLineFor(item, qty) {
+    var unit = itemUnit(item);
+    var suggest = qty != null && qty !== '' ? qty : (item.reorderEntry !== '' && item.reorderEntry != null ? item.reorderEntry : 1);
+    var base = namedBase(suggest, unit, item);
+    return {
+      id: item.id, name: item.name, qty: suggest, unit: unit, base: base,
+      current: item.onHandDisplay || 'Not counted',
+      display: formatCount(base, item)
+    };
+  }
   function orderSheet(overlay) {
-    var lines = overlay.lines.map(function (line, index) {
-      return '<p><strong>' + esc(line.name) + '</strong><br>' + esc(line.display) + '</p>';
+    var lines = overlay.lines.map(function (line) {
+      return '<div class="order-line"><strong>' + esc(line.name) + '</strong><span class="hint"> · On hand ' + esc(line.current || 'Not counted') + '</span>' +
+        '<label class="order-qty-label" for="oq-' + esc(line.id) + '">Quantity ordered</label>' +
+        '<div class="url-row"><input id="oq-' + esc(line.id) + '" data-field="order-line-qty" data-id="' + esc(line.id) + '" inputmode="decimal" value="' + esc(line.qty) + '" aria-label="Quantity ordered for ' + esc(line.name) + '"><span class="quiet">' + esc(line.unit) + '</span></div></div>';
     }).join('');
     return '<h2>Mark ordered</h2><div class="field"><label>Date</label><input data-field="order-date" value="' + esc(overlay.date) + '"></div>' + lines +
-      '<p class="hint">This records the order only. Nothing is emailed.</p>' +
+      '<p class="hint">This records the order and how many were ordered. Nothing is emailed. You will see the quantity when you mark it received.</p>' +
       '<button class="primary full" data-action="order-save">Save order</button>';
+  }
+  function orderPickRows(query) {
+    var words = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
+    var rows = state.items.filter(function (item) {
+      if (item.archived || item.status === 'Ordered') return false;
+      if (!words.length) return true;
+      var hay = [item.name, item.vendor, item.category, item.sku, item.id].join(' ').toLowerCase();
+      return words.every(function (w) { return hay.indexOf(w) !== -1; });
+    }).sort(function (a, b) { return String(a.name).toLowerCase() < String(b.name).toLowerCase() ? -1 : 1; });
+    var shown = rows.slice(0, 40);
+    if (!shown.length) return '<p class="hint">No item to order matches that.</p>';
+    return shown.map(function (item) {
+      return '<button class="option" data-action="order-pick-choose" data-id="' + esc(item.id) + '"><span>' + esc(item.name) + '</span><span class="hint">' + esc(item.vendor || item.category || '') + '</span></button>';
+    }).join('') + (rows.length > shown.length ? '<p class="hint">Showing ' + shown.length + ' of ' + rows.length + '. Type to narrow it down.</p>' : '');
+  }
+  function orderPickSheet(overlay) {
+    return '<h2>Mark an item ordered</h2><div class="field"><input data-field="order-pick-q" placeholder="Search by name or vendor" value="' + esc(overlay.query || '') + '" autocomplete="off"></div>' +
+      '<div id="order-pick-list">' + orderPickRows(overlay.query) + '</div>';
   }
   function receiveSheet(overlay) {
     var line = overlay.line;
     return '<h2>Receive ' + esc(line.name) + '</h2><p>On hand now: ' + esc(line.current) + '</p>' +
-      '<div class="url-row"><input id="receive-qty" inputmode="decimal" value="' + esc(line.qty) + '"><span>' + esc(line.unit) + '</span></div>' +
+      (line.orderedText ? '<p class="ordered-note">' + esc(line.orderedText) + '</p>' : '') +
+      '<div class="field"><label for="receive-qty">Quantity that arrived</label><div class="url-row"><input id="receive-qty" inputmode="decimal" value="' + esc(line.qty) + '"><span>' + esc(line.unit) + '</span></div></div>' +
       '<p class="hint">This quantity is added to the shelf and the order is closed.</p>' +
-      '<button class="primary full" data-action="receive-save">Add to stock</button>';
+      '<button class="primary full" data-action="receive-save">Add to stock</button>' +
+      '<p class="receive-or">Already counted on the shelf?</p>' +
+      '<button class="secondary full" data-action="receive-as-is">Mark received as is</button>' +
+      '<p class="hint">Closes the order and leaves the stock count exactly as it is.</p>';
   }
   function vendorSheet(overlay) {
     var vendor = overlay.vendor;
@@ -1369,6 +1419,10 @@
     else if (action === 'order-save') saveOrder();
     else if (action === 'receive-open') openReceive(id);
     else if (action === 'receive-save') saveReceive();
+    else if (action === 'receive-as-is') saveReceiveAsIs();
+    else if (action === 'order-item') openOrderItem(id);
+    else if (action === 'order-pick-open') openOrderPick();
+    else if (action === 'order-pick-choose') openOrderItem(id);
     else if (action === 'mailto-vendor') { event.preventDefault(); openMailto(node.getAttribute('data-vendor')); }
     else if (action === 'labels-all') { visibleItems().forEach(function (item) { state.labelChecks[item.id] = true; }); render(); }
     else if (action === 'labels-none') { state.labelChecks = {}; render(); }
@@ -1419,6 +1473,15 @@
       state.overlay.vendor[map[field]] = event.target.value;
     }
     if (field === 'order-date' && state.overlay) state.overlay.date = event.target.value;
+    if (field === 'order-line-qty' && state.overlay && state.overlay.lines) {
+      var orderLineId = event.target.getAttribute('data-id');
+      state.overlay.lines.forEach(function (line) { if (line.id === orderLineId) line.qty = event.target.value; });
+    }
+    if (field === 'order-pick-q' && state.overlay && state.overlay.type === 'order-pick') {
+      state.overlay.query = event.target.value;
+      var pickList = document.getElementById('order-pick-list');
+      if (pickList) pickList.innerHTML = orderPickRows(state.overlay.query);
+    }
     if (field === 'paste-url') state.pasteBuffer = event.target.value;
   }
   function onChange(event) {
@@ -1942,24 +2005,37 @@
       if (!item || item.vendor !== vendor && vendor !== 'No vendor yet') return;
       if ((item.vendor || 'No vendor yet') !== vendor) return;
       var qtyInput = document.querySelector('[data-order-qty="' + item.id + '"]');
-      var unit = itemUnit(item);
-      var qty = qtyInput ? qtyInput.value : 1;
-      var base = namedBase(qty, unit, item);
-      lines.push({
-        id: item.id, name: item.name, qty: qty, unit: unit, base: base,
-        display: formatCount(base, item)
-      });
+      lines.push(orderLineFor(item, qtyInput ? qtyInput.value : 1));
     });
     if (!lines.length) return toast('Choose at least one item.');
     state.overlay = { type: 'order', date: state.today, lines: lines };
     renderOverlay();
   }
+  function openOrderItem(id) {
+    var item = findItem(id);
+    if (!item) return;
+    if (item.archived) return toast(item.name + ' is archived.');
+    if (item.status === 'Ordered' || item.orderedDate) return toast(item.name + ' is already on order. Mark it received first.');
+    state.overlay = { type: 'order', date: state.today, lines: [orderLineFor(item)] };
+    renderOverlay();
+    var box = document.getElementById('oq-' + item.id);
+    if (box && box.focus) { box.focus(); if (box.select) box.select(); }
+  }
+  function openOrderPick() {
+    state.overlay = { type: 'order-pick', query: '' };
+    renderOverlay();
+  }
   function saveOrder() {
     var overlay = state.overlay;
+    for (var v = 0; v < overlay.lines.length; v++) {
+      var typed = String(overlay.lines[v].qty == null ? '' : overlay.lines[v].qty).trim();
+      var n = Number(typed);
+      if (typed === '' || !isFinite(n) || n <= 0) return toast('Enter a quantity to order for ' + overlay.lines[v].name + '.');
+    }
     var payload = {
       date: overlay.date,
       lines: overlay.lines.map(function (line) {
-        return { id: line.id, qty: line.qty, unit: line.unit };
+        return { id: line.id, qty: String(line.qty).trim(), unit: line.unit };
       })
     };
     var ids = [];
@@ -1969,7 +2045,7 @@
       beginMutation(item);
       ids.push(item.id);
       item.orderedDate = payload.date;
-      item.orderedQty = typeof namedBase === 'function' ? namedBase(line.qty, line.unit, item) : Number(line.qty);
+      item.orderedQty = namedBase(line.qty, line.unit, item);
       applyLocalStatus(item);
     });
     state.overlay = null;
@@ -1993,6 +2069,10 @@
       render();
     });
   }
+  function orderedNote(item) {
+    if (!item || item.orderedQty == null || item.orderedQty === '') return item && item.orderedDate ? 'Ordered ' + item.orderedDate + '.' : '';
+    return 'Ordered ' + formatCount(item.orderedQty, item) + (item.orderedDate ? ' on ' + item.orderedDate : '') + '.';
+  }
   function openReceive(id) {
     var item = findItem(id);
     var unit = itemUnit(item);
@@ -2000,31 +2080,28 @@
       type: 'receive',
       line: {
         id: item.id, name: item.name, unit: unit, qty: qtyNum(item.orderedQty == null ? 1 : item.orderedQty),
-        current: item.onHandDisplay || 'Not counted'
+        current: item.onHandDisplay || 'Not counted',
+        orderedText: orderedNote(item)
       }
     };
     renderOverlay();
   }
-  function saveReceive() {
-    var line = state.overlay.line;
-    var qty = document.getElementById('receive-qty').value;
-    var payload = {
-      date: state.today,
-      lines: [{ id: line.id, qty: qty, unit: line.unit }]
-    };
+  function finishReceive(line, payload, doneText) {
     var item = findItem(line.id);
     if (item) {
       beginMutation(item);
-      var received = typeof namedBase === 'function' ? namedBase(qty, line.unit, item) : Number(qty);
-      var base = item.quantity == null ? 0 : Number(item.quantity);
-      item.quantity = roundQty(base + Number(received || 0));
+      if (!payload.asIs) {
+        var received = namedBase(payload.lines[0].qty, line.unit, item);
+        var base = item.quantity == null ? 0 : Number(item.quantity);
+        item.quantity = roundQty(base + Number(received || 0));
+      }
       item.orderedDate = '';
       item.orderedQty = null;
       item.openExpenseId = '';
       applyLocalStatus(item);
     }
     state.overlay = null;
-    toast('Added to stock');
+    toast(doneText);
     render();
     runServer('markReceived', payload).then(function (res) {
       if (!res || res.ok === false) {
@@ -2043,6 +2120,20 @@
       toast(err.message);
       render();
     });
+  }
+  function saveReceive() {
+    var line = state.overlay.line;
+    var qty = document.getElementById('receive-qty').value;
+    finishReceive(line, { date: state.today, lines: [{ id: line.id, qty: qty, unit: line.unit }] }, 'Added to stock');
+  }
+  // Closes the order and leaves the stock count alone. The data line receives 0, which adds nothing to the shelf.
+  function saveReceiveAsIs() {
+    var line = state.overlay.line;
+    var item = findItem(line.id);
+    if (item && (item.quantity == null || item.quantity === '')) {
+      return toast('Count this item first, so its stock is not set to zero.');
+    }
+    finishReceive(line, { date: state.today, asIs: true, lines: [{ id: line.id, qty: '0', unit: line.unit, asIs: true }] }, 'Marked received. Stock not changed');
   }
   function openMailto(vendor) {
     var lines = [];
@@ -2211,31 +2302,44 @@
         Promise.resolve(ZXingWASM.prepareZXingModule({
           overrides: { locateFile: function (p, prefix) { return /\.wasm$/.test(p) ? wasmUrl : (prefix || '') + p; } },
           fireImmediately: true
-        })).then(function () { finish(true); }, function (e) { finish(false, errText(e)); });
+        })).then(function () {
+          // Warm up: one tiny read so the first real read does not pay for compiling the decoder.
+          try { Promise.resolve(ZXingWASM.readBarcodes({ data: new Uint8ClampedArray(64 * 64 * 4).fill(255), width: 64, height: 64 }, ZX_FAST)).catch(function () {}); } catch (e) {}
+          finish(true);
+        }, function (e) { finish(false, errText(e)); });
       } catch (e) { finish(false, errText(e)); }
     });
     return zx.promise;
   }
   // For checks and support: which reader is in use.
-  try { window.LogisticsScanInfo = function () { return { decoder: zx.ready ? 'zxing' : (typeof jsQR === 'function' ? 'jsqr' : 'none'), failed: zx.failed }; }; } catch (e) {}
+  try { window.LogisticsScanInfo = function () { return { decoder: zx.ready ? 'zxing' : (typeof jsQR === 'function' ? 'jsqr' : 'none'), failed: zx.failed, readAt: scan.readAt || 0, marks: scan.marks || null }; }; } catch (e) {}
   var ZX_OPTIONS = { formats: ['QRCode'], tryHarder: true, tryRotate: true, tryInvert: true, tryDownscale: true, maxNumberOfSymbols: 1 };
+  // The quick reader for the live camera: a clean, upright, dark-on-light code is found without the slow searches.
+  var ZX_FAST = { formats: ['QRCode'], tryHarder: false, tryRotate: false, tryInvert: false, tryDownscale: false, maxNumberOfSymbols: 1 };
+  // Start loading the decoder as soon as the app starts, so the scan screen never waits for it.
+  try { setTimeout(function () { zxingReady(); }, 150); } catch (e) {}
   function jsqrDecode(imageData, both) {
     if (typeof jsQR !== 'function' || !imageData) return '';
     var code = jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: both ? 'attemptBoth' : 'dontInvert' });
     return code && code.data ? String(code.data) : '';
   }
   // Reads one QR code from pixels. Resolves to the text in the code, or ''.
-  function decodePixels(imageData, both) {
-    if (!imageData) return Promise.resolve('');
+  // Resolves to { text, position } (position: four corners in pixels of imageData, when known) or null.
+  function decodeDetailed(imageData, both, options) {
+    if (!imageData) return Promise.resolve(null);
     if (zx.ready) {
-      return Promise.resolve(ZXingWASM.readBarcodes(imageData, ZX_OPTIONS)).then(function (results) {
+      return Promise.resolve(ZXingWASM.readBarcodes(imageData, options || ZX_OPTIONS)).then(function (results) {
         for (var i = 0; results && i < results.length; i++) {
-          if (results[i] && results[i].isValid !== false && results[i].text) return String(results[i].text);
+          if (results[i] && results[i].isValid !== false && results[i].text) return { text: String(results[i].text), position: results[i].position || null };
         }
-        return '';
+        return null;
       });
     }
-    return Promise.resolve(jsqrDecode(imageData, both));
+    var text = jsqrDecode(imageData, both);
+    return Promise.resolve(text ? { text: text, position: null } : null);
+  }
+  function decodePixels(imageData, both) {
+    return decodeDetailed(imageData, both).then(function (r) { return r ? r.text : ''; });
   }
   function decoderAvailable() {
     return zx.ready || typeof jsQR === 'function' || (typeof ZXingWASM !== 'undefined' && !zx.failed);
@@ -2258,6 +2362,7 @@
     ctx.imageSmoothingEnabled = true;
     try { ctx.imageSmoothingQuality = 'high'; } catch (e) {}
     ctx.drawImage(source, sx, sy, sw, sh, 0, 0, w, h);
+    grab.last = { sx: sx, sy: sy, sw: sw, sh: sh, w: w, h: h };
     return ctx.getImageData(0, 0, w, h);
   }
   // A code was read: open the item, or show the list searched for what the code said.
@@ -2376,8 +2481,7 @@
   function stopScan() {
     scan.gen++;
     scan.starting = false;
-    if (scan.timer) clearTimeout(scan.timer);
-    scan.timer = 0;
+    hideOutline();
     if (scan.stream) scan.stream.getTracks().forEach(function (track) { try { track.stop(); } catch (e) {} });
     scan.stream = null;
     var video = scan.video || document.getElementById('scan-video');
@@ -2412,15 +2516,74 @@
     return attempt(0);
   }
   // Passes over the live picture: the middle (the box on screen) at full camera detail, the whole frame, and a tighter middle.
-  var SCAN_PASSES = [
-    { crop: 0.6, cap: 1000 }, { crop: 1, cap: 1280 }, { crop: 0.4, cap: 864 }, { crop: 0.6, cap: 1000 }, { crop: 0.3, cap: 720 }, { crop: 1, cap: 1280 }
-  ];
+  // Cheapest and most likely first (the middle at camera detail, quick reader); the slower searches take the turns in between.
+  // Every camera picture gets one quick look first; when that finds nothing, one slower, wider-searching look at the same picture
+  // (the slower ones take turns: enlarged middle, tight middle, whole frame, smallest middle).
+  var FAST_PASSES = [{ crop: 0.6, cap: 648, fast: true }, { crop: 1, cap: 1280, fast: true }];
+  var HEAVY_PASSES = [{ crop: 0.6, cap: 1000 }, { crop: 0.4, cap: 864 }, { crop: 1, cap: 1280 }, { crop: 0.3, cap: 720 }];
   function framePixels(video, canvas, pass) {
     var vw = video.videoWidth, vh = video.videoHeight;
     var side = Math.min(vw, vh) * pass.crop;
     var sw = pass.crop === 1 ? vw : Math.round(side);
     var sh = pass.crop === 1 ? vh : Math.round(side);
     return grab(canvas, video, Math.round((vw - sw) / 2), Math.round((vh - sh) / 2), sw, sh, pass.cap, pass.crop < 1);
+  }
+  // The outline: a green rounded shape over the code, drawn in an SVG laid exactly over the video (taps pass through it).
+  function videoToScreen(video, vx, vy) {
+    var cw = video.clientWidth, ch = video.clientHeight, vw = video.videoWidth, vh = video.videoHeight;
+    var fit = 'contain';
+    try { fit = (window.getComputedStyle(video).objectFit || 'contain'); } catch (e) {}
+    var k = fit === 'cover' ? Math.max(cw / vw, ch / vh) : fit === 'fill' ? 0 : Math.min(cw / vw, ch / vh);
+    if (!k) return { x: vx * cw / vw, y: vy * ch / vh };
+    return { x: (cw - vw * k) / 2 + vx * k, y: (ch - vh * k) / 2 + vy * k };
+  }
+  // Four corner points from the reader (pixels of the small picture it looked at) to points on screen.
+  function outlinePoints(video, position, look) {
+    if (!position || !look || !look.w || !look.h) return null;
+    var keys = ['topLeft', 'topRight', 'bottomRight', 'bottomLeft'], pts = [];
+    for (var i = 0; i < keys.length; i++) {
+      var p = position[keys[i]];
+      if (!p || typeof p.x !== 'number' || typeof p.y !== 'number') return null;
+      pts.push(videoToScreen(video, look.sx + p.x * look.sw / look.w, look.sy + p.y * look.sh / look.h));
+    }
+    return pts;
+  }
+  function roundedPath(pts, pad) {
+    // Grow the shape a little around its middle, then round every corner.
+    var cx = 0, cy = 0, i;
+    for (i = 0; i < 4; i++) { cx += pts[i].x / 4; cy += pts[i].y / 4; }
+    var g = pts.map(function (p) {
+      var dx = p.x - cx, dy = p.y - cy, d = Math.sqrt(dx * dx + dy * dy) || 1;
+      return { x: p.x + dx / d * pad, y: p.y + dy / d * pad };
+    });
+    var d = '';
+    for (i = 0; i < 4; i++) {
+      var a = g[(i + 3) % 4], b = g[i], c = g[(i + 1) % 4];
+      var l1 = Math.hypot(a.x - b.x, a.y - b.y) || 1, l2 = Math.hypot(c.x - b.x, c.y - b.y) || 1;
+      var r = Math.min(14, l1 * 0.3, l2 * 0.3);
+      var p1 = { x: b.x + (a.x - b.x) / l1 * r, y: b.y + (a.y - b.y) / l1 * r };
+      var p2 = { x: b.x + (c.x - b.x) / l2 * r, y: b.y + (c.y - b.y) / l2 * r };
+      d += (i ? 'L' : 'M') + p1.x.toFixed(1) + ' ' + p1.y.toFixed(1) + 'Q' + b.x.toFixed(1) + ' ' + b.y.toFixed(1) + ' ' + p2.x.toFixed(1) + ' ' + p2.y.toFixed(1);
+    }
+    return d + 'Z';
+  }
+  function showOutline(video, pts) {
+    var svg = document.getElementById('scan-outline');
+    var path = document.getElementById('scan-outline-path');
+    if (!svg || !path || !pts) return false;
+    svg.setAttribute('viewBox', '0 0 ' + video.clientWidth + ' ' + video.clientHeight);
+    path.setAttribute('d', roundedPath(pts, 6));
+    svg.removeAttribute('hidden');
+    svg.classList.add('hit');
+    var reticle = document.getElementById('scan-reticle');
+    if (reticle) reticle.classList.add('faded');
+    return true;
+  }
+  function hideOutline() {
+    var svg = document.getElementById('scan-outline');
+    if (svg) { svg.setAttribute('hidden', ''); svg.classList.remove('hit'); }
+    var reticle = document.getElementById('scan-reticle');
+    if (reticle) reticle.classList.remove('faded');
   }
   function sizeReticle(video) {
     var box = document.getElementById('scan-reticle');
@@ -2478,12 +2641,14 @@
     var gen = scan.gen;
     scan.starting = true;
     scan.video = videoNow;
+    scan.marks = { start: performance.now() };
     openCamera().then(function (stream) {
       var video = document.getElementById('scan-video');
       if (gen !== scan.gen || state.view !== 'scan' || !video) {
         stream.getTracks().forEach(function (track) { track.stop(); });
         return;
       }
+      scan.marks.stream = performance.now();
       scan.starting = false;
       scan.stream = stream;
       scan.video = video;
@@ -2510,36 +2675,66 @@
         });
       } catch (e2) {}
       var canvas = document.createElement('canvas');
-      var count = 0, frames = 0, fails = 0, hinted = false, started = Date.now();
+      var count = 0, fails = 0, hinted = false, started = Date.now(), opened = false;
+      // One look at a time, back to back: wait for the next camera picture, read it, and go again straight away.
+      var nextFrame = function (fn) {
+        var done = false;
+        var go = function () { if (done) return; done = true; fn(); };
+        try { if (typeof video.requestVideoFrameCallback === 'function') video.requestVideoFrameCallback(go); else requestAnimationFrame(go); } catch (e7) { requestAnimationFrame(go); }
+        setTimeout(go, 250); // never stall if the picture callback does not come
+      };
       var loop = function () {
-        scan.timer = 0;
-        if (gen !== scan.gen || state.view !== 'scan') return;
+        if (gen !== scan.gen || state.view !== 'scan' || opened) return;
         if (!(video.readyState >= 2 && video.videoWidth)) {
           if (!hinted && Date.now() - started > 6000) { hinted = true; setScanHelp(null, 'The camera picture has not started. Take a photo of the label instead.'); }
-          scan.timer = setTimeout(loop, 120);
+          setTimeout(loop, 100);
           return;
         }
-        if (!(count % 12)) sizeReticle(video);
-        var pass = SCAN_PASSES[count++ % SCAN_PASSES.length];
-        var pixels = null;
-        try { pixels = framePixels(video, canvas, pass); } catch (e5) { pixels = null; if (++fails === 8) scanProblem('camera picture', e5); }
-        decodePixels(pixels, false).then(function (text) {
-          frames++;
-          if (gen !== scan.gen || state.view !== 'scan') return;
-          if (text) { openScannedText(text); return; }
+        if (!(count % 24)) sizeReticle(video);
+        if (!scan.marks.frame) scan.marks.frame = performance.now();
+        var heavyPass = HEAVY_PASSES[count % HEAVY_PASSES.length];
+        count++;
+        var tryPass = function (pass) {
+          var pixels = null, look = null;
+          try { pixels = framePixels(video, canvas, pass); look = grab.last; } catch (e5) { if (++fails === 8) scanProblem('camera picture', e5); return Promise.resolve(null); }
+          return decodeDetailed(pixels, false, pass.fast ? ZX_FAST : ZX_OPTIONS).then(function (hit) { return hit && hit.text ? { hit: hit, look: look } : null; });
+        };
+        var chain = tryPass(FAST_PASSES[0]);
+        FAST_PASSES.slice(1).concat([heavyPass]).forEach(function (p) {
+          chain = chain.then(function (got) {
+            if (got || gen !== scan.gen || state.view !== 'scan' || opened) return got;
+            return tryPass(p);
+          });
+        });
+        chain.then(function (got) {
+          if (gen !== scan.gen || state.view !== 'scan' || opened) return;
+          if (got) {
+            var hit = got.hit, look = got.look;
+            opened = true;
+            scan.readAt = performance.now();
+            scan.marks.passes = count;
+            var pts = null;
+            try { pts = outlinePoints(video, hit.position, look); } catch (e8) { pts = null; }
+            var shown = false;
+            try { shown = showOutline(video, pts); } catch (e9) { shown = false; }
+            // Show the outline for a moment, then open the item.
+            if (shown) setTimeout(function () { if (gen === scan.gen && state.view === 'scan') openScannedText(hit.text); }, 160);
+            else openScannedText(hit.text);
+            return;
+          }
           if (!hinted && Date.now() - started > 9000) {
             hinted = true;
             setScanHelp('Still looking. Hold steady about 8 to 12 inches away with the code inside the box, or take a photo of the label.', '');
           }
-          scan.timer = setTimeout(loop, 40);
+          nextFrame(loop);
         }, function (e6) {
           if (gen !== scan.gen || state.view !== 'scan') return;
           if (++fails === 8) scanProblem('reading', e6);
-          scan.timer = setTimeout(loop, 120);
+          setTimeout(loop, 120);
         });
       };
       sizeReticle(video);
-      scan.timer = setTimeout(loop, 60);
+      nextFrame(loop);
     }).catch(function (e) {
       if (gen !== scan.gen) return;
       scan.starting = false;
