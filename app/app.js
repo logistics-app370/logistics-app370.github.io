@@ -1572,7 +1572,7 @@
   function openDraftPick(kind) {
     var rows = [];
     if (kind === 'category') {
-      state.categories.forEach(function (cat) { rows.push({ label: cat.name, value: cat.name, hint: cat.defaultLocation }); });
+      state.categories.forEach(function (cat) { rows.push({ label: cat.name, value: cat.name }); });
     } else if (kind === 'location') {
       rows.push({ label: 'No room', value: '' });
       state.locations.forEach(function (name) { rows.push({ label: name, value: name }); });
