@@ -82,7 +82,7 @@
     return post({ action: name, token: t, payload: payload || {} }).then(function (res) {
       if (res && res.auth === false) {
         signOutLocal();
-        showSignIn('Your sign-in ended. Enter your email to get a new code.');
+        showSignIn('Your sign-in ended. Enter your email to sign in again.');
         throw new Error('Please sign in again.');
       }
       if (res && res.who) setWho(res.who);
@@ -106,19 +106,11 @@
   function showSignIn(message) {
     $('app').hidden = true;
     $('auth').hidden = false;
-    $('auth-code-form').hidden = true;
     $('auth-email-form').hidden = false;
     $('auth-sub').textContent = 'Sign in with the email your manager added.';
     var last = load(EMAIL_KEY);
     if (last && !$('auth-email').value) $('auth-email').value = last;
     msg(API_URL ? (message || '') : 'This test app is not connected yet.', !API_URL);
-  }
-  function showCodeStep(email) {
-    $('auth-email-form').hidden = true;
-    $('auth-code-form').hidden = false;
-    $('auth-sub').textContent = 'Check ' + email + ' for a 6-digit code.';
-    $('auth-code').value = '';
-    setTimeout(function () { try { $('auth-code').focus(); } catch (err) {} }, 30);
   }
   function deviceLabel() {
     var ua = navigator.userAgent || '';
@@ -128,31 +120,21 @@
     return 'Computer';
   }
 
-  function requestCode(email) {
+  // Email-only sign-in: if the email is on the allowed list (More > People),
+  // the data line hands back a session right away. No code is emailed.
+  function signInWithEmail(email) {
     var button = $('auth-send');
-    busy(button, true, 'Sending…');
+    busy(button, true, 'Signing in…');
     msg('');
-    return post({ action: 'requestCode', email: email }).then(function (res) {
-      busy(button, false, 'Email me a code');
-      if (!res.ok) { msg(res.error || 'Could not send a code.', true); return; }
-      store(EMAIL_KEY, email);
-      showCodeStep(email);
-      msg(res.message || 'Code sent.');
-    }).catch(function (err) {
-      busy(button, false, 'Email me a code');
-      msg(err.message || String(err), true);
-    });
-  }
-
-  function verify() {
-    var email = load(EMAIL_KEY) || $('auth-email').value.trim();
-    var code = $('auth-code').value.replace(/\D/g, '');
-    if (code.length !== 6) { msg('Enter the 6 digits from the email.', true); return; }
-    var button = $('auth-verify');
-    busy(button, true, 'Checking…');
-    post({ action: 'verifyCode', email: email, code: code, device: deviceLabel() }).then(function (res) {
+    return post({ action: 'signInEmail', email: email, device: deviceLabel() }).then(function (res) {
       busy(button, false, 'Sign in');
-      if (!res.ok || !res.token) { msg(res.error || 'That code did not work.', true); $('auth-code').select(); return; }
+      if (res.listed === false) {
+        msg("This email isn't on the allowed list", true);
+        try { $('auth-email').focus(); $('auth-email').select(); } catch (err) {}
+        return;
+      }
+      if (!res.ok || !res.token) { msg(res.error || 'Could not sign in. Try again.', true); return; }
+      store(EMAIL_KEY, email);
       store(TOKEN_KEY, res.token);
       setWho({ email: res.email, role: res.role, name: res.name });
       msg('');
@@ -168,19 +150,8 @@
       e.preventDefault();
       var email = $('auth-email').value.trim().toLowerCase();
       if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { msg('Enter your email address.', true); return; }
-      requestCode(email);
+      signInWithEmail(email);
     });
-    $('auth-code-form').addEventListener('submit', function (e) { e.preventDefault(); verify(); });
-    $('auth-code').addEventListener('input', function () {
-      var v = this.value.replace(/\D/g, '').slice(0, 6);
-      if (v !== this.value) this.value = v;
-      if (v.length === 6) verify();
-    });
-    $('auth-resend').addEventListener('click', function () {
-      var email = load(EMAIL_KEY);
-      if (email) requestCode(email);
-    });
-    $('auth-change').addEventListener('click', function () { showSignIn(''); $('auth-email').focus(); });
     document.addEventListener('click', function (e) {
       var node = e.target && e.target.closest ? e.target.closest('[data-action="sign-out"], [data-action="open-people"]') : null;
       if (!node) return;
