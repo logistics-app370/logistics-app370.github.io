@@ -796,6 +796,19 @@
       '.receive-or{margin:16px 0 8px;text-align:center;color:var(--muted);font-size:14px;}',
       '.order-other-btn{margin:0 0 12px;}',
       '#order-pick-list{max-height:50vh;overflow:auto;}',
+      '.scan-cross{position:absolute;left:50%;top:50%;width:64px;height:64px;transform:translate(-50%,-50%);pointer-events:none;}',
+      '.scan-cross[hidden]{display:none;}',
+      '.scan-cross::before,.scan-cross::after{content:"";position:absolute;background:#ffd84d;box-shadow:0 0 0 1.5px rgba(0,0,0,.55);border-radius:2px;}',
+      '.scan-cross::before{left:0;right:0;top:50%;height:4px;margin-top:-2px;}',
+      '.scan-cross::after{top:0;bottom:0;left:50%;width:4px;margin-left:-2px;}',
+      '.scan-tap-btn{min-height:64px;font-size:22px;font-weight:750;margin:0 0 12px;touch-action:manipulation;}',
+      '.scan-tap-btn[hidden]{display:none;}',
+      '.scan-tap-btn[disabled]{opacity:.75;}',
+      '.scan-picks{margin:0 0 12px;padding:12px;border:2px solid var(--accent);border-radius:14px;}',
+      '.scan-picks[hidden]{display:none;}',
+      '.scan-picks-title{margin:0 0 8px;font-weight:700;}',
+      '.scan-pick{margin:0 0 8px;min-height:52px;}',
+      '.scan-next-btn{min-height:56px;font-size:19px;margin:12px 0 4px;}',
       '@keyframes scanflash{from{stroke-width:10;fill:rgba(46,230,110,.5);}to{stroke-width:4;fill:rgba(46,230,110,.2);}}',
       '.scan-search-btn{margin-top:12px;}',
       '.scan-photo-input{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);border:0;}',
@@ -1015,7 +1028,7 @@
     var link = openOrderButtonHtml(item.orderUrl);
     if (!link && vendor && vendor.website && isSafeHttpUrl(vendor.website)) link = '<a class="linkish" href="' + esc(vendor.website) + '" target="_blank" rel="noopener noreferrer" data-action="open-order-link">Open ' + esc(vendor.name) + '</a>';
     var email = vendor && vendor.email ? vendor.email : item.vendorEmail;
-    return '<div class="card item-detail"><span class="badge ' + esc(item.status.toLowerCase()) + '">' + esc(item.status) + '</span><h2>' + esc(item.name) + '</h2>' +
+    return '<div class="card item-detail"><span class="badge ' + esc(item.status.toLowerCase()) + '">' + esc(item.status) + '</span><h2>' + esc(item.name) + '</h2>' + scanNextHtml() +
       (contentsNote(item) ? '<p class="card-meta">' + esc(contentsNote(item)) + '</p>' : '') +
       '<p>' + esc(item.category) + '</p><p>' + esc(placeLine(item) || 'No room yet') + '</p>' +
       (item.stockedAt ? '<p class="card-meta">Stocked at ' + esc(item.stockedAt) + '</p>' : '') +
@@ -1233,7 +1246,7 @@
   }
   function renderScan() {
     return '<div class="card scan-card">' +
-      '<div class="scan-stage"><video id="scan-video" class="scan-video" playsinline muted autoplay hidden></video><div class="scan-reticle" id="scan-reticle" aria-hidden="true" hidden></div><svg id="scan-outline" class="scan-outline" aria-hidden="true" focusable="false" hidden><path id="scan-outline-path" d=""></path></svg></div>' +
+      '<div class="scan-stage"><video id="scan-video" class="scan-video" playsinline muted autoplay hidden></video><div class="scan-reticle" id="scan-reticle" aria-hidden="true" hidden></div><svg id="scan-outline" class="scan-outline" aria-hidden="true" focusable="false" hidden><path id="scan-outline-path" d=""></path></svg><div class="scan-cross" id="scan-cross" aria-hidden="true" hidden></div></div><button type="button" class="primary full scan-tap-btn" id="scan-tap" data-action="scan-tap" hidden>Scan</button><div class="scan-picks" id="scan-picks" role="group" aria-label="Choose the label" hidden></div>' +
       '<canvas id="scan-canvas" hidden></canvas>' +
       '<p id="scan-help">The live camera is not always available here. Take a photo of the label instead.</p>' +
       '<p class="error-text" id="scan-error"></p>' +
@@ -1472,7 +1485,11 @@
     else if (action === 'edit-vendor') openVendor(node.getAttribute('data-name'));
     else if (action === 'vendor-method') { state.overlay.vendor.orderMethod = node.getAttribute('data-value'); renderOverlay(); }
     else if (action === 'vendor-save') saveVendor();
-    else if (action === 'scan') { state.view = 'scan'; render(); }
+    else if (action === 'scan') { scan.fromScan = null; state.view = 'scan'; render(); }
+    else if (action === 'scan-tap') tapScan();
+    else if (action === 'scan-pick') chooseScanPick(Number(node.getAttribute('data-index')));
+    else if (action === 'scan-pick-cancel') { hideScanPicks(); setScanHelp('Aim the crosshair at the label you want, then tap Scan.', ''); }
+    else if (action === 'scan-next') scanNext();
     if (action === 'archive-ask' || action === 'close-overlay') render();
   }
   function onInput(event) {
@@ -2253,7 +2270,7 @@
     });
   }
 
-  var scan = { stream: null, timer: 0, gen: 0, video: null, starting: false, photoBusy: false, hooked: false, warm: null, buf: null };
+  var scan = { stream: null, timer: 0, gen: 0, video: null, starting: false, photoBusy: false, hooked: false, warm: null, buf: null, tap: null, picks: null, fromScan: null, fromScanView: '' };
   function isIOS() {
     var ua = String((typeof navigator !== 'undefined' && navigator.userAgent) || '');
     if (/iPad|iPhone|iPod/.test(ua)) return true;
@@ -2286,6 +2303,8 @@
     var btn = document.getElementById('scan-photo-btn');
     var reticle = document.getElementById('scan-reticle');
     if (reticle) { if (mode === 'live') reticle.removeAttribute('hidden'); else reticle.setAttribute('hidden', ''); }
+    var cross = document.getElementById('scan-cross');
+    if (cross) { if (mode === 'live') cross.removeAttribute('hidden'); else cross.setAttribute('hidden', ''); }
     if (video) {
       if (mode === 'live') video.removeAttribute('hidden');
       else {
@@ -2302,7 +2321,10 @@
         btn.textContent = 'Take a photo of the label';
       }
     }
-    if (mode === 'live') setScanHelp('Point the camera at the code on the label, about 8 to 12 inches away, and keep it inside the box.', '');
+    var tapBtn = document.getElementById('scan-tap');
+    if (tapBtn) { if (mode === 'live') tapBtn.removeAttribute('hidden'); else tapBtn.setAttribute('hidden', ''); }
+    hideScanPicks();
+    if (mode === 'live') setScanHelp('Aim the crosshair at the label you want, about 8 to 12 inches away, then tap Scan.', '');
     else setScanHelp('The live camera is not available here. Take a photo of the label instead.', '');
   }
   function errText(err) {
@@ -2374,6 +2396,28 @@
     var text = jsqrDecode(imageData, both);
     return Promise.resolve(text ? { text: text, position: null } : null);
   }
+  // Every QR code in the picture, with where each one is (tap-to-scan picks the one nearest the crosshair).
+  var ZX_MANY = { formats: ['QRCode'], tryHarder: true, tryRotate: true, tryInvert: true, tryDownscale: true, maxNumberOfSymbols: 10 };
+  function decodeAll(imageData) {
+    if (!imageData) return Promise.resolve([]);
+    if (zx.ready) {
+      return Promise.resolve(ZXingWASM.readBarcodes(imageData, ZX_MANY)).then(function (results) {
+        var out = [];
+        for (var i = 0; results && i < results.length; i++) {
+          if (results[i] && results[i].isValid !== false && results[i].text) out.push({ text: String(results[i].text), position: results[i].position || null });
+        }
+        return out;
+      });
+    }
+    if (typeof jsQR !== 'function') return Promise.resolve([]);
+    var code = jsQR(imageData.data, imageData.width, imageData.height, { inversionAttempts: 'attemptBoth' });
+    if (!code || !code.data) return Promise.resolve([]);
+    var loc = code.location, pos = null;
+    if (loc && loc.topLeftCorner && loc.topRightCorner && loc.bottomRightCorner && loc.bottomLeftCorner) {
+      pos = { topLeft: loc.topLeftCorner, topRight: loc.topRightCorner, bottomRight: loc.bottomRightCorner, bottomLeft: loc.bottomLeftCorner };
+    }
+    return Promise.resolve([{ text: String(code.data), position: pos }]);
+  }
   function decodePixels(imageData, both) {
     return decodeDetailed(imageData, both).then(function (r) { return r ? r.text : ''; });
   }
@@ -2401,11 +2445,41 @@
     grab.last = { sx: sx, sy: sy, sw: sw, sh: sh, w: w, h: h };
     return ctx.getImageData(0, 0, w, h);
   }
+  // Angled labels: turn the picture by rot degrees and/or stretch it (kx across, ky down) to undo foreshortening,
+  // around the picture's middle, on a white background. look.inv maps the result back to camera-picture pixels.
+  function grabAngled(canvas, video, rot, kx, ky, maxSide, smooth) {
+    var vw = video.videoWidth, vh = video.videoHeight;
+    var a = rot * Math.PI / 180, c = Math.cos(a), sn = Math.sin(a);
+    var bw = Math.abs(vw * c) + Math.abs(vh * sn), bh = Math.abs(vw * sn) + Math.abs(vh * c);
+    var k = Math.min(1, maxSide / Math.max(bw * kx, bh * ky));
+    var w = Math.max(1, Math.round(bw * kx * k)), h = Math.max(1, Math.round(bh * ky * k));
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
+    var ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, w, h);
+    ctx.imageSmoothingEnabled = true;
+    try { ctx.imageSmoothingQuality = 'high'; } catch (e) {}
+    ctx.translate(w / 2, h / 2);
+    ctx.scale(kx * k, ky * k);
+    ctx.rotate(a);
+    ctx.drawImage(video, -vw / 2, -vh / 2);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    // canvas = T(w/2,h/2) * S(kx*k, ky*k) * R(a) * T(-vw/2,-vh/2) * video; invert it.
+    var sx = kx * k, sy = ky * k;
+    var inv = [c / sx, sn / sy, vw / 2 - c / sx * (w / 2) - sn / sy * (h / 2),
+               -sn / sx, c / sy, vh / 2 + sn / sx * (w / 2) - c / sy * (h / 2)];
+    grab.last = { sx: 0, sy: 0, sw: vw, sh: vh, w: w, h: h, inv: inv };
+    var id = ctx.getImageData(0, 0, w, h);
+    return smooth ? smoothPixels(id) : id;
+  }
   // A code was read: open the item, or show the list searched for what the code said.
   function openScannedText(text) {
     var found = matchScan(text, state.items);
     stopScan(true);
     if (found.kind === 'one') {
+      scan.fromScan = found.item.id;
       showItem(found.item.id);
       toast('Found ' + found.item.name);
       return found;
@@ -2517,6 +2591,8 @@
   // keepWarm: after a scan, keep the camera on for a short while so the next scan starts at once.
   function stopScan(keepWarm) {
     scan.gen++;
+    scan.tap = null;
+    hideScanPicks();
     scan.starting = false;
     hideOutline();
     var stream = scan.stream;
@@ -2656,7 +2732,8 @@
     for (var i = 0; i < keys.length; i++) {
       var p = position[keys[i]];
       if (!p || typeof p.x !== 'number' || typeof p.y !== 'number') return null;
-      pts.push(videoToScreen(video, look.sx + p.x * look.sw / look.w, look.sy + p.y * look.sh / look.h));
+      var v = lookToVideo(look, p.x, p.y);
+      pts.push(videoToScreen(video, v.x, v.y));
     }
     return pts;
   }
@@ -2704,6 +2781,202 @@
     box.style.width = side + 'px';
     box.style.height = side + 'px';
   }
+
+  // ---- Tap to scan ---------------------------------------------------------------------------------------------
+  var TAP_MS = 1000;
+  function setTapButton(busy) {
+    var btn = document.getElementById('scan-tap');
+    if (!btn) return;
+    btn.disabled = !!busy;
+    btn.textContent = busy ? 'Reading…' : 'Scan';
+  }
+  function hideScanPicks() {
+    scan.picks = null;
+    var box = document.getElementById('scan-picks');
+    if (box) { box.setAttribute('hidden', ''); box.innerHTML = ''; }
+  }
+  // The middle of a code, in camera-picture pixels.
+  // A point in the picture the reader looked at -> camera-picture pixels (undoes crop, scale, rotation and stretch).
+  function lookToVideo(look, x, y) {
+    if (look.inv) { var m = look.inv; return { x: m[0] * x + m[1] * y + m[2], y: m[3] * x + m[4] * y + m[5] }; }
+    return { x: look.sx + x * look.sw / look.w, y: look.sy + y * look.sh / look.h };
+  }
+  function codeCentre(position, look) {
+    if (!position || !look || !look.w || !look.h) return null;
+    var keys = ['topLeft', 'topRight', 'bottomRight', 'bottomLeft'], x = 0, y = 0;
+    for (var i = 0; i < 4; i++) {
+      var p = position[keys[i]];
+      if (!p || typeof p.x !== 'number' || typeof p.y !== 'number') return null;
+      var v = lookToVideo(look, p.x, p.y);
+      x += v.x / 4;
+      y += v.y / 4;
+    }
+    return { x: x, y: y };
+  }
+  function tapMerge(tap, c) {
+    var key = scanClean(c.text) || c.text;
+    var had = tap.codes[key];
+    if (!had) { tap.codes[key] = c; tap.order.push(key); return; }
+    if (!had.centre && c.centre) tap.codes[key] = c;
+  }
+  function tapList(tap) {
+    return tap.order.map(function (k) { return tap.codes[k]; });
+  }
+  // Looks at one camera picture with the same dim/blur-robust looks as before, and gathers every code found.
+  // Extra looks for labels seen at an angle, tried only when the plain looks read nothing (or nothing near the crosshair):
+  // turned by 45, 30, 20 and 60 degrees either way (phone tilted), stretched across or down to undo foreshortening
+  // (phone not square to the shelf, or looking up or down at the label), turned and stretched together, smoothed for dim light,
+  // and a larger middle crop for small, distant codes.
+  var ANGLE_LOOKS = [
+    { rot: 45 }, { rot: -45 }, { rot: 30 }, { rot: -30 },
+    { kx: 1.5 }, { ky: 1.5 },
+    { rot: 20 }, { rot: -20 }, { rot: 60 }, { rot: -60 },
+    { kx: 2 }, { ky: 2 },
+    { rot: 45, kx: 1.5 }, { rot: -45, kx: 1.5 }, { rot: 45, ky: 1.5 }, { rot: -45, ky: 1.5 },
+    { smooth: true, rot: 45 }, { smooth: true, rot: -45 }, { smooth: true, kx: 1.5 }, { smooth: true, ky: 1.5 },
+    { crop: 0.85 }
+  ];
+  var ANGLE_MAX_SIDE = 1280;
+  function angleLook(video, canvas, spec, dark) {
+    if (spec.crop) {
+      var id = framePixels(video, canvas, { crop: spec.crop, cap: 1600 });
+      var look = { sx: grab.last.sx, sy: grab.last.sy, sw: grab.last.sw, sh: grab.last.sh, w: grab.last.w, h: grab.last.h };
+      return { pixels: dark ? smoothPixels(id) : id, look: look };
+    }
+    var px = grabAngled(canvas, video, spec.rot || 0, spec.kx || 1, spec.ky || 1, ANGLE_MAX_SIDE, !!(spec.smooth || dark));
+    var l = grab.last;
+    return { pixels: px, look: { sx: l.sx, sy: l.sy, sw: l.sw, sh: l.sh, w: l.w, h: l.h, inv: l.inv } };
+  }
+  function tapLook(video, canvas, tap, dk) {
+    var dark = dk >= 4;
+    var n = tap.frames;
+    var plan = dark ? [LOOK_FULL_SMOOTH, LOOK_CROP_SMOOTH, LOOK_FULL, LOOK_TINY] : [LOOK_FULL, LOOK_CROP_SMOOTH, LOOK_FULL_SMOOTH, LOOK_TINY];
+    // Two looks per picture: the whole picture first (so every label in view is seen), then one other look in turn.
+    var looks = [plan[0], plan[1 + (n % 3)]];
+    if (n % 3 === 2 && !dark) looks = [LOOK_FULL, LOOK_TINY];
+    var codes = [], count = 0;
+    var add = function (hits, look) {
+      hits.forEach(function (h) { codes.push({ text: h.text, position: h.position, look: look, centre: codeCentre(h.position, look) }); });
+    };
+    var step = function (i) {
+      if (i >= looks.length) return extra(0);
+      var pixels = null, look = null;
+      try { pixels = framePixels(video, canvas, looks[i]); look = { sx: grab.last.sx, sy: grab.last.sy, sw: grab.last.sw, sh: grab.last.sh, w: grab.last.w, h: grab.last.h }; }
+      catch (e) { return Promise.reject(e); }
+      count++;
+      if (framePixels.p90 >= 0) dk = Math.max(0, Math.min(12, dk + (framePixels.p90 < 120 ? 1 : -1)));
+      return decodeAll(pixels).then(function (hits) { add(hits, look); return step(i + 1); });
+    };
+    // Angled looks: only once the plain looks have not found a code near the crosshair, and only while the tap's second lasts.
+    var extra = function (j) {
+      var known = tapList(tap).concat(codes);
+      if (j >= 4 || tap.angleIdx >= ANGLE_LOOKS.length || Date.now() - tap.at >= TAP_MS) return Promise.resolve({ codes: codes, dk: dk, looks: count });
+      // Something was read: stop (a single code is taken wherever it is; several are settled by the crosshair choice).
+      if (known.length) return Promise.resolve({ codes: codes, dk: dk, looks: count });
+      var spec = ANGLE_LOOKS[tap.angleIdx++];
+      var got = null;
+      try { got = angleLook(video, canvas, spec, dark); } catch (e) { return extra(j + 1); }
+      count++;
+      return decodeAll(got.pixels).then(function (hits) { add(hits, got.look); return extra(j + 1); });
+    };
+    return step(0);
+  }
+  function tapScan() {
+    if (state.view !== 'scan' || !scan.stream) return;
+    var video = scan.video || document.getElementById('scan-video');
+    if (!video || !(video.readyState >= 2 && video.videoWidth)) { setScanHelp(null, 'The camera picture has not started yet. Try again in a moment.'); return; }
+    if (scan.tap && scan.tap.gen === scan.gen) return;
+    hideScanPicks();
+    hideOutline();
+    setScanHelp('Reading…', '');
+    setTapButton(true);
+    scan.tap = { gen: scan.gen, at: Date.now(), frames: 0, looks: 0, fails: 0, busy: false, codes: {}, order: [], angleIdx: 0 };
+  }
+  function pickLabel(text) {
+    var found = matchScan(text, state.items);
+    if (found.kind === 'one') return found.item.name;
+    return found.query || scanClean(text);
+  }
+  function showScanPicks(codes) {
+    var box = document.getElementById('scan-picks');
+    scan.picks = codes.map(function (c) { return c.text; });
+    if (!box) return;
+    var html = '<p class="scan-picks-title">Which label did you mean?</p>';
+    codes.forEach(function (c, i) {
+      html += '<button type="button" class="secondary full scan-pick" data-action="scan-pick" data-index="' + i + '">' + esc(pickLabel(c.text)) + '</button>';
+    });
+    html += '<button type="button" class="ghost full scan-pick-cancel" data-action="scan-pick-cancel">Cancel</button>';
+    box.innerHTML = html;
+    box.removeAttribute('hidden');
+  }
+  function openChosen(video, code) {
+    scan.readAt = performance.now();
+    var pts = null;
+    try { pts = outlinePoints(video, code.position, code.look); } catch (e8) { pts = null; }
+    var shown = false;
+    try { shown = showOutline(video, pts); } catch (e9) { shown = false; }
+    var gen = scan.gen;
+    if (shown) setTimeout(function () { if (gen === scan.gen && state.view === 'scan') openScannedText(code.text); }, 110);
+    else openScannedText(code.text);
+  }
+  function finishTap(video, tap, codes) {
+    scan.tap = null;
+    setTapButton(false);
+    scan.marks.tapFrames = tap.frames;
+    scan.marks.tapLooks = tap.looks;
+    if (!codes.length) {
+      setScanHelp('No code in view. Aim at the label and tap Scan again.', '');
+      return;
+    }
+    if (codes.length === 1) {
+      setScanHelp(null, '');
+      openChosen(video, codes[0]);
+      return;
+    }
+    var vw = video.videoWidth, vh = video.videoHeight;
+    var withPos = codes.filter(function (c) { return !!c.centre; });
+    if (withPos.length !== codes.length) {
+      setScanHelp('Several codes were read. Choose the one you meant.', '');
+      showScanPicks(codes);
+      return;
+    }
+    var ranked = codes.map(function (c) {
+      var dx = c.centre.x - vw / 2, dy = c.centre.y - vh / 2;
+      return { code: c, d: Math.sqrt(dx * dx + dy * dy) };
+    }).sort(function (a, b) { return a.d - b.d; });
+    // About equally close to the crosshair: within 8% of the picture's shorter side (and under 1.25x the nearer distance).
+    var tieGap = Math.max(24, Math.min(vw, vh) * 0.08);
+    if (ranked[1].d - ranked[0].d <= tieGap) {
+      setScanHelp('Two codes are about the same distance from the crosshair. Choose the one you meant.', '');
+      showScanPicks(ranked.map(function (r) { return r.code; }));
+      return;
+    }
+    setScanHelp(null, '');
+    openChosen(video, ranked[0].code);
+  }
+  function chooseScanPick(index) {
+    var picks = scan.picks;
+    if (!picks || index < 0 || index >= picks.length) return;
+    var text = picks[index];
+    hideScanPicks();
+    openScannedText(text);
+  }
+  // Scan next: from an item opened by a scan, straight back to the live camera (still warm, ready for the next tap).
+  function scanNextHtml() {
+    if (!scan.fromScan) return '';
+    if (state.view === 'item' && state.selectedId === scan.fromScan) return '<button type="button" class="primary full scan-next-btn" data-action="scan-next">Scan next</button>';
+    if (state.view !== 'item' && isDesktop() && state.selectedId === scan.fromScan) return '<button type="button" class="primary full scan-next-btn" data-action="scan-next">Scan next</button>';
+    return '';
+  }
+  function scanNext() {
+    // Count changes on the item screen are saved by the same queue as usual; send any waiting one now.
+    try { if (state.selectedId && qtyQueue[state.selectedId]) { clearTimeout(qtyQueue[state.selectedId].timer); flushQty(state.selectedId); } } catch (e) {}
+    scan.fromScan = null;
+    state.overlay = null;
+    state.view = 'scan';
+    render();
+  }
+
   // Hooks that keep working even when the screen is redrawn while the iPhone camera sheet is open.
   function hookScanScreen() {
     zxingReady();
@@ -2787,16 +3060,18 @@
         });
       } catch (e2) {}
       var canvas = document.createElement('canvas');
-      var count = 0, fails = 0, hinted = false, started = Date.now(), opened = false, dk = 0;
-      // One look at a time, back to back: wait for the next camera picture, read it, and go again straight away.
+      var count = 0, hinted = false, started = Date.now(), dk = 0;
+      scan.tap = null;
+      // One look at a time, back to back: wait for the next camera picture, then go again straight away.
       var nextFrame = function (fn) {
         var done = false;
         var go = function () { if (done) return; done = true; fn(); };
         try { if (typeof video.requestVideoFrameCallback === 'function') video.requestVideoFrameCallback(go); else requestAnimationFrame(go); } catch (e7) { requestAnimationFrame(go); }
         setTimeout(go, 250); // never stall if the picture callback does not come
       };
+      // Tap to scan: the camera only previews. Nothing is read until Scan is tapped, so a neighbouring label can never open by itself.
       var loop = function () {
-        if (gen !== scan.gen || state.view !== 'scan' || opened) return;
+        if (gen !== scan.gen || state.view !== 'scan') return;
         if (!(video.readyState >= 2 && video.videoWidth)) {
           if (!hinted && Date.now() - started > 6000) { hinted = true; setScanHelp(null, 'The camera picture has not started. Take a photo of the label instead.'); }
           setTimeout(loop, 100);
@@ -2804,45 +3079,27 @@
         }
         if (!(count % 24)) sizeReticle(video);
         if (!scan.marks.frame) scan.marks.frame = performance.now();
-        var n = count++;
-        var dark = dk >= 4;
-        // At most two looks per camera picture, the second only when the first found nothing. Bright light: the middle, then the whole
-        // picture or the smoothed middle in turn. Dim light: the smoothed middle first.
-        var plan = dark ? [LOOK_CROP_SMOOTH, [LOOK_FULL_SMOOTH, LOOK_CROP, LOOK_FULL_SMOOTH, LOOK_TINY][n % 4]] : [LOOK_CROP, [LOOK_FULL, LOOK_CROP_SMOOTH, LOOK_FULL, LOOK_TINY][n % 4]];
-        var tryPass = function (pass) {
-          var pixels = null, look = null;
-          try { pixels = framePixels(video, canvas, pass); look = grab.last; } catch (e5) { if (++fails === 8) scanProblem('camera picture', e5); return Promise.resolve(null); }
-          if (framePixels.p90 >= 0) dk = Math.max(0, Math.min(12, dk + (framePixels.p90 < 120 ? 1 : -1)));
-          return decodeDetailed(pixels, false, ZX_OPTIONS).then(function (hit) { return hit && hit.text ? { hit: hit, look: look } : null; });
-        };
-        var chain = tryPass(plan[0]).then(function (got) {
-          if (got || gen !== scan.gen || state.view !== 'scan' || opened) return got;
-          return tryPass(plan[1]);
-        });
-        chain.then(function (got) {
-          if (gen !== scan.gen || state.view !== 'scan' || opened) return;
-          if (got) {
-            var hit = got.hit, look = got.look;
-            opened = true;
-            scan.readAt = performance.now();
-            scan.marks.passes = count;
-            var pts = null;
-            try { pts = outlinePoints(video, hit.position, look); } catch (e8) { pts = null; }
-            var shown = false;
-            try { shown = showOutline(video, pts); } catch (e9) { shown = false; }
-            // Show the outline for a moment, then open the item.
-            if (shown) setTimeout(function () { if (gen === scan.gen && state.view === 'scan') openScannedText(hit.text); }, 110);
-            else openScannedText(hit.text);
-            return;
-          }
-          if (!hinted && Date.now() - started > 9000) {
-            hinted = true;
-            setScanHelp('Still looking. Hold steady about 8 to 12 inches away with the code inside the box, or take a photo of the label.', '');
-          }
+        count++;
+        var tap = scan.tap;
+        if (!tap || tap.gen !== gen || tap.busy) { nextFrame(loop); return; }
+        tap.busy = true;
+        tapLook(video, canvas, tap, dk).then(function (res) {
+          tap.busy = false;
+          dk = res.dk;
+          if (gen !== scan.gen || state.view !== 'scan' || scan.tap !== tap) return;
+          tap.frames++;
+          tap.looks += res.looks;
+          res.codes.forEach(function (c) { tapMerge(tap, c); });
+          var codes = tapList(tap);
+          // Stop once something was read; otherwise keep trying fresh pictures, with angled looks, for about a second.
+          var settled = codes.length > 0;
+          if (settled || Date.now() - tap.at >= TAP_MS) { finishTap(video, tap, codes); if (state.view === 'scan' && gen === scan.gen) nextFrame(loop); return; }
           nextFrame(loop);
         }, function (e6) {
-          if (gen !== scan.gen || state.view !== 'scan') return;
-          if (++fails === 8) scanProblem('reading', e6);
+          tap.busy = false;
+          if (gen !== scan.gen || state.view !== 'scan' || scan.tap !== tap) return;
+          if (++tap.fails === 8) scanProblem('reading', e6);
+          if (Date.now() - tap.at >= TAP_MS) { finishTap(video, tap, tapList(tap)); if (state.view === 'scan' && gen === scan.gen) nextFrame(loop); return; }
           setTimeout(loop, 120);
         });
       };
