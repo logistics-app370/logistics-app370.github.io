@@ -32,7 +32,10 @@
     draft: null,
     overlay: null,
     labelChecks: {},
-    headerKey: ''
+    headerKey: '',
+    printerList: [],
+    printerListLoaded: false,
+    printerQuery: ''
   };
 
   function esc(value) {
@@ -296,7 +299,9 @@
         vendors: state.vendors,
         items: state.items,
         expenses: state.expenses,
-        activity: state.activity
+        activity: state.activity,
+        printerList: state.printerList,
+        printerListLoaded: state.printerListLoaded
       };
       localStorage.setItem(LOCAL_BOOT, JSON.stringify({ savedAt: Date.now(), data: payload }));
     } catch (err) {}
@@ -316,7 +321,7 @@
   function itemsSig() {
     return state.items.map(function (it) {
       return [it.id, it.quantity, it.status, it.orderedDate, it.orderedQty, it.archived, it.updatedAt, it.location, it.specific, it.name, it.category, it.lastCountedAt || '', it.needsCount ? '1' : '0', it.orderUrl || '', it.unit || ''].join(':');
-    }).join('|') + '#' + (state.today || '') + '#' + (state.countsResetOn || '') + '#' + state.items.length;
+    }).join('|') + '#' + JSON.stringify(state.printerList || []) + '#' + (state.today || '') + '#' + (state.countsResetOn || '') + '#' + state.items.length;
   }
   function applyBootstrap(res) {
     var kept = {};
@@ -342,6 +347,10 @@
     state.vendors = res.vendors || [];
     state.expenses = res.expenses || [];
     state.activity = res.activity || [];
+    if (Array.isArray(res.printerList)) {
+      state.printerList = res.printerList;
+      state.printerListLoaded = res.printerListFound !== false;
+    }
     state.items = (res.items || []).map(function (item) {
       return kept[item.id] ? kept[item.id] : item;
     });
@@ -772,6 +781,26 @@
     var el = document.createElement('style');
     el.id = 'v19-app-styles';
     el.textContent = [
+      '.printer-lookup{margin:0 0 18px;padding:14px;border:1px solid var(--line);border-radius:14px;background:var(--surface);}',
+      '.printer-lookup h3{margin:2px 0 4px;font-size:18px;}',
+      '.printer-lookup .search{width:100%;box-sizing:border-box;padding:12px;border-radius:9px;border:1px solid var(--line);margin-top:8px;}',
+      '.printer-results{margin-top:10px;display:grid;gap:10px;}',
+      '.printer-hit{border:1px solid var(--line);border-left:3px solid #e3c27a;border-radius:10px;padding:10px 12px;}',
+      '.printer-hit-head{display:flex;justify-content:space-between;gap:8px;align-items:baseline;flex-wrap:wrap;}',
+      '.printer-hit-head strong{font-size:16px;}',
+      '.printer-hit-head span{font-size:12px;color:var(--muted);}',
+      '.printer-toner{font-size:17px;font-weight:700;color:var(--accent);margin:4px 0;}',
+      '.printer-hit dl{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;margin:6px 0 0;font-size:13px;}',
+      '.printer-hit dt{color:var(--muted);} .printer-hit dd{margin:0;}',
+      '.printer-picks{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;}',
+      '.printer-picks button{min-height:36px;padding:0 12px;font-size:13px;}',
+      '.printer-browse{margin-top:6px;} .printer-browse summary{cursor:pointer;color:var(--accent);font-size:13px;padding:6px 0;}',
+      '.printer-hit-actions{display:flex;justify-content:flex-end;margin-top:8px;}',
+      '.printer-edit-btn{min-height:36px;padding:0 16px;font-size:13px;}',
+      '.printer-add-btn{margin-top:10px;min-height:40px;font-size:14px;}',
+      '.printer-edit-error{color:#ffb3aa;margin:8px 0;}',
+      '.sheet .field{margin-top:10px;}',
+      '.printer-stock-title{margin:6px 0 10px;font-size:15px;color:var(--muted);font-weight:650;}',
       '.unit-chips{display:flex;flex-wrap:wrap;gap:8px;}',
       '.unit-chips .chip{min-height:44px;min-width:44px;padding:0 14px;font-size:13px;font-weight:650;}',
       '.unit-chips .chip.active{background:var(--accent);color:#10251d;border-color:var(--accent);}',
@@ -899,11 +928,176 @@
     else if (view === 'scan') html = renderScan();
     main.innerHTML = html;
   }
+
+  // ------------------------------------------------ printer lookup by person (Toners)
+  function printerNorm(value) {
+    return String(value == null ? '' : value).toLowerCase().replace(/\s+/g, ' ').trim();
+  }
+  function printerNames() {
+    var seen = {}, names = [];
+    (state.printerList || []).forEach(function (row) {
+      var name = String(row.person || '').trim();
+      var key = printerNorm(name);
+      if (!key || seen[key]) return;
+      seen[key] = true;
+      names.push(name);
+    });
+    return names.sort(function (a, b) { return a.localeCompare(b); });
+  }
+  function printerMatches(query) {
+    var q = printerNorm(query);
+    if (!q) return [];
+    var words = q.split(' ');
+    var hits = (state.printerList || []).filter(function (row) {
+      var name = printerNorm(row.person);
+      if (!name) return false;
+      if (name.indexOf(q) !== -1) return true;
+      // every typed word appears somewhere in the name (e.g. "rachael h")
+      return words.every(function (w) { return name.indexOf(w) !== -1; });
+    });
+    // Exact name matches first, then names that start with the text, then the rest, keeping sheet order.
+    function rank(row) {
+      var name = printerNorm(row.person);
+      if (name === q) return 0;
+      if (name.indexOf(q) === 0) return 1;
+      return 2;
+    }
+    return hits.map(function (row, i) { return { row: row, i: i }; })
+      .sort(function (a, b) { return rank(a.row) - rank(b.row) || a.i - b.i; })
+      .map(function (x) { return x.row; });
+  }
+  function printerField(label, value) {
+    var v = String(value == null ? '' : value).trim();
+    return '<dt>' + esc(label) + '</dt><dd>' + (v ? esc(v) : '<span class="quiet">&mdash;</span>') + '</dd>';
+  }
+  function printerResultsHtml() {
+    var q = String(state.printerQuery || '').trim();
+    if (!state.printerListLoaded || !(state.printerList || []).length) {
+      return '<p class="hint">The Printer List is not available yet.</p>';
+    }
+    if (!q) {
+      var names = printerNames();
+      return '<p class="hint">Type part of a name. ' + names.length + ' names are on the Printer List.</p>' +
+        '<details class="printer-browse"><summary>Or pick a name from the list</summary><div class="printer-picks">' +
+        names.map(function (n) {
+          return '<button type="button" class="chip" data-action="printer-pick" data-value="' + esc(n) + '">' + esc(n) + '</button>';
+        }).join('') + '</div></details>' + printerAddButtonHtml();
+    }
+    var hits = printerMatches(q);
+    if (!hits.length) {
+      return '<p class="hint">No printer is assigned to a name matching &ldquo;' + esc(q) + '&rdquo;.</p>' +
+        '<button type="button" class="secondary" data-action="printer-clear">Clear</button>' + printerAddButtonHtml();
+    }
+    var people = {};
+    hits.forEach(function (h) { people[printerNorm(h.person)] = true; });
+    var nPeople = Object.keys(people).length;
+    var html = '<p class="hint">' + hits.length + (hits.length === 1 ? ' printer' : ' printers') +
+      (nPeople > 1 ? ' for ' + nPeople + ' matching names' : '') + ' &middot; <button type="button" class="link-btn" data-action="printer-clear" style="background:none;border:0;color:var(--accent);padding:0;min-height:0;font:inherit;text-decoration:underline;cursor:pointer">Clear</button></p>';
+    hits.forEach(function (row) {
+      var toner = String(row.toner || '').trim();
+      html += '<div class="printer-hit"><div class="printer-hit-head"><strong>' + esc(row.person) + '</strong><span>' + esc(row.branch) + '</span></div>' +
+        '<div class="printer-toner">' + (toner ? esc(toner) : 'No toner listed') + '</div>' +
+        '<dl>' + printerField('Printer', row.printer) + printerField('Notes', row.notes) + printerField('Dymo', row.dymo) +
+        (String(row.sourceNote || '').trim() ? printerField('Source note', row.sourceNote) : '') +
+        '</dl>' +
+        (row.row ? '<div class="printer-hit-actions"><button type="button" class="secondary printer-edit-btn" data-action="printer-edit" data-row="' + esc(row.row) + '">Edit</button></div>' : '') +
+        '</div>';
+    });
+    return html + printerAddButtonHtml();
+  }
+  function printerAddButtonHtml() {
+    if (!state.printerListLoaded) return '';
+    return '<button type="button" class="secondary full printer-add-btn" data-action="printer-add">+ Add a printer</button>';
+  }
+  function printerBranches() {
+    var seen = {}, out = [];
+    (state.printerList || []).forEach(function (r) {
+      var b = String(r.branch || '').trim();
+      if (b && !seen[printerNorm(b)]) { seen[printerNorm(b)] = true; out.push(b); }
+    });
+    return out;
+  }
+  function printerSnapshot(row) {
+    var out = {};
+    ['branch', 'person', 'printer', 'toner', 'notes', 'dymo'].forEach(function (k) { out[k] = String(row[k] == null ? '' : row[k]); });
+    return out;
+  }
+  function openPrinterEdit(rowNumber) {
+    var row = (state.printerList || []).filter(function (r) { return Number(r.row) === Number(rowNumber); })[0];
+    if (!row) { toast('That printer is no longer on the list. Refresh and try again.'); return; }
+    state.overlay = { type: 'printer-edit', mode: 'edit', row: row.row, original: printerSnapshot(row), draft: printerSnapshot(row), error: '', saving: false };
+    renderOverlay();
+  }
+  function openPrinterAdd() {
+    var blank = { branch: '', person: '', printer: '', toner: '', notes: '', dymo: '' };
+    state.overlay = { type: 'printer-edit', mode: 'add', row: null, original: null, draft: blank, error: '', saving: false };
+    renderOverlay();
+  }
+  function printerEditSheet(o) {
+    var d = o.draft;
+    function field(key, label, extra) {
+      return '<div class="field"><label for="pe-' + key + '">' + label + '</label><input id="pe-' + key + '" data-field="printer-edit-' + key + '" value="' + esc(d[key] || '') + '" autocomplete="off"' + (extra || '') + '></div>';
+    }
+    return '<h2>' + (o.mode === 'add' ? 'Add a printer' : 'Edit printer') + '</h2>' +
+      '<p class="hint">' + (o.mode === 'add' ? 'Adds a new row to the Printer List.' : 'Changes are saved to the Printer List. If someone changes printers, change the person here.') + '</p>' +
+      field('person', 'Person / Location <span class="req">Required</span>', ' list="printer-names"') +
+      field('branch', 'Branch', ' list="printer-branches"') +
+      '<datalist id="printer-branches">' + printerBranches().map(function (b) { return '<option value="' + esc(b) + '"></option>'; }).join('') + '</datalist>' +
+      field('printer', 'Printer type') +
+      field('toner', 'Toner type') +
+      field('notes', 'Notes') +
+      field('dymo', 'Dymo') +
+      (o.error ? '<p class="printer-edit-error" role="alert">' + esc(o.error) + '</p>' : '') +
+      '<button class="primary full" data-action="printer-save"' + (o.saving ? ' disabled' : '') + '>' + (o.saving ? 'Saving…' : (o.mode === 'add' ? 'Add printer' : 'Save')) + '</button>';
+  }
+  function savePrinterEdit() {
+    var o = state.overlay;
+    if (!o || o.type !== 'printer-edit' || o.saving) return;
+    if (!String(o.draft.person || '').trim()) { o.error = 'Add the person or location.'; renderOverlay(); return; }
+    o.error = '';
+    o.saving = true;
+    renderOverlay();
+    var payload = printerSnapshot(o.draft);
+    if (o.mode === 'edit') { payload.row = o.row; payload.original = o.original; }
+    runServer(o.mode === 'add' ? 'addPrinterRow' : 'savePrinterRow', payload).then(function (res) {
+      o.saving = false;
+      if (!res || res.ok === false) {
+        o.error = (res && res.error) || 'Could not save';
+        if (state.overlay === o) renderOverlay();
+        return;
+      }
+      if (Array.isArray(res.printerList)) {
+        state.printerList = res.printerList;
+        state.printerListLoaded = res.printerListFound !== false;
+      }
+      persistBootCache();
+      if (state.overlay === o) state.overlay = null;
+      // Show the saved printer under its (possibly new) person.
+      state.printerQuery = payload.person;
+      toast(o.mode === 'add' ? 'Printer added' : 'Saved to the Printer List');
+      render();
+    }).catch(function (err) {
+      o.saving = false;
+      o.error = 'Not saved. ' + (err && err.message ? err.message : 'Could not save');
+      if (state.overlay === o) renderOverlay();
+    });
+  }
+  function printerLookupHtml() {
+    var names = printerNames();
+    return '<section class="printer-lookup" id="printer-lookup" aria-label="Find toner by person">' +
+      '<span class="eyebrow">FIND TONER BY PERSON</span><h3>Who needs toner?</h3>' +
+      '<input class="search" id="printer-person" data-field="printer-query" list="printer-names" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type or pick a person" value="' + esc(state.printerQuery || '') + '">' +
+      '<datalist id="printer-names">' + names.map(function (n) { return '<option value="' + esc(n) + '"></option>'; }).join('') + '</datalist>' +
+      '<div class="printer-results" id="printer-results">' + printerResultsHtml() + '</div>' +
+      '</section><h3 class="printer-stock-title">Toner stock</h3>';
+  }
+
   function renderList() {
     var items = visibleItems();
     var scope = isTonersView() ? tonerItems() : state.items;
     var left = uncounted(scope).length;
     var html = '<div class="overview"><div><span class="eyebrow">' + (isTonersView() ? 'TONERS' : 'YOUR INVENTORY') + '</span><h2>' + (isTonersView() ? 'Toner stock.' : 'Ready for the day.') + '</h2></div><div class="overview-stats"><button data-action="filter-status" data-value="Needs reorder"><strong>' + scope.filter(function (it) { return !it.archived && it.status === 'Low'; }).length + '</strong><span>Running low</span></button><button data-action="filter-status" data-value="Needs reorder"><strong>' + scope.filter(function (it) { return !it.archived && it.status === 'Out'; }).length + '</strong><span>Out of stock</span></button></div></div>';
+    if (isTonersView()) html += printerLookupHtml();
     if (state.countsResetOn) {
       html += '<p class="hint" id="counts-reset-line">Counts reset on ' + esc(formatResetDate(state.countsResetOn)) + '</p>';
     }
@@ -1327,6 +1521,7 @@
     else if (overlay.type === 'receive') body = receiveSheet(overlay);
     else if (overlay.type === 'confirm') body = '<h2>' + esc(overlay.title) + '</h2><p>' + esc(overlay.body) + '</p><button class="primary full" data-action="confirm-yes">' + esc(overlay.confirmLabel || 'Confirm') + '</button><button class="ghost full" data-action="close-overlay">Cancel</button>';
     else if (overlay.type === 'vendor') body = vendorSheet(overlay);
+    else if (overlay.type === 'printer-edit') body = printerEditSheet(overlay);
     host.innerHTML = '<div class="overlay"><div class="sheet">' + body + '<button class="ghost full" data-action="close-overlay">Close</button></div></div>';
   }
   function pickerHtml(overlay) {
@@ -1411,7 +1606,17 @@
     if (!node) return;
     var action = node.getAttribute('data-action');
     var id = node.getAttribute('data-id');
-    if (action === 'save-threshold') { saveThreshold(id, node); }
+    if (action === 'printer-edit') { openPrinterEdit(node.getAttribute('data-row')); return; }
+    if (action === 'printer-add') { openPrinterAdd(); return; }
+    if (action === 'printer-save') { savePrinterEdit(); return; }
+    if (action === 'printer-pick' || action === 'printer-clear') {
+      state.printerQuery = action === 'printer-pick' ? (node.getAttribute('data-value') || '') : '';
+      var pin = document.getElementById('printer-person');
+      if (pin) { pin.value = state.printerQuery; if (action === 'printer-clear') pin.focus(); }
+      var pbox = document.getElementById('printer-results');
+      if (pbox) pbox.innerHTML = printerResultsHtml();
+    }
+    else if (action === 'save-threshold') { saveThreshold(id, node); }
     else if (action === 'nav') { state.view = node.getAttribute('data-view'); state.tabView = state.view; state.overlay = null; state.draft = null; render(); }
     else if (action === 'back') { state.view = state.tabView || 'list'; state.overlay = null; state.draft = null; render(); }
     else if (action === 'close-panel') {
@@ -1494,6 +1699,16 @@
   }
   function onInput(event) {
     var field = event.target.getAttribute('data-field');
+    if (field && field.indexOf('printer-edit-') === 0 && state.overlay && state.overlay.type === 'printer-edit') {
+      state.overlay.draft[field.slice('printer-edit-'.length)] = event.target.value;
+      return;
+    }
+    if (field === 'printer-query') {
+      state.printerQuery = event.target.value;
+      var box = document.getElementById('printer-results');
+      if (box) box.innerHTML = printerResultsHtml();
+      return;
+    }
     if (field === 'query') {
       state.query = event.target.value;
       if (searchTimer) clearTimeout(searchTimer);

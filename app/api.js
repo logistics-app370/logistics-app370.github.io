@@ -14,6 +14,7 @@
   var ACTIONS = {
     getBootstrap: 1, saveCount: 1, setQuantity: 1, markOrdered: 1, markReceived: 1,
     saveItem: 1, archiveItem: 1, addCategory: 1, setCategoryDefault: 1, addLocation: 1, addUnit: 1, updateVendor: 1,
+    savePrinterRow: 1, addPrinterRow: 1,
     listUsers: 1, addUser: 1, removeUser: 1, signOutUser: 1, setUserRole: 1
   };
   var REFRESH_AFTER_MS = 45000;
