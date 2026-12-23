@@ -795,8 +795,10 @@
       '.printer-picks{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;}',
       '.printer-picks button{min-height:36px;padding:0 12px;font-size:13px;}',
       '.printer-browse{margin-top:6px;} .printer-browse summary{cursor:pointer;color:var(--accent);font-size:13px;padding:6px 0;}',
-      '.printer-hit-actions{display:flex;justify-content:flex-end;margin-top:8px;}',
+      '.printer-hit-actions{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px;margin-top:8px;}',
       '.printer-edit-btn{min-height:36px;padding:0 16px;font-size:13px;}',
+      '.printer-updated{margin-top:6px;font-size:12px;color:var(--muted);}',
+      '.printer-location-now{margin:6px 0 0;font-size:13px;color:var(--muted);}',
       '.printer-add-btn{margin-top:10px;min-height:40px;font-size:14px;}',
       '.printer-edit-error{color:#ffb3aa;margin:8px 0;}',
       '.sheet .field{margin-top:10px;}',
@@ -1000,7 +1002,9 @@
         '<dl>' + printerField('Printer', row.printer) + printerField('Notes', row.notes) + printerField('Dymo', row.dymo) +
         (String(row.sourceNote || '').trim() ? printerField('Source note', row.sourceNote) : '') +
         '</dl>' +
-        (row.row ? '<div class="printer-hit-actions"><button type="button" class="secondary printer-edit-btn" data-action="printer-edit" data-row="' + esc(row.row) + '">Edit</button></div>' : '') +
+        '<div class="printer-updated">Last updated: ' + (String(row.lastUpdated || '').trim() ? esc(String(row.lastUpdated).trim()) : 'not yet') + '</div>' +
+        (row.row ? '<div class="printer-hit-actions"><button type="button" class="secondary printer-edit-btn" data-action="printer-location" data-row="' + esc(row.row) + '">Update location</button>' +
+          '<button type="button" class="secondary printer-edit-btn" data-action="printer-edit" data-row="' + esc(row.row) + '">Edit</button></div>' : '') +
         '</div>';
     });
     return html + printerAddButtonHtml();
@@ -1028,6 +1032,12 @@
     state.overlay = { type: 'printer-edit', mode: 'edit', row: row.row, original: printerSnapshot(row), draft: printerSnapshot(row), error: '', saving: false };
     renderOverlay();
   }
+  function openPrinterLocation(rowNumber) {
+    var row = (state.printerList || []).filter(function (r) { return Number(r.row) === Number(rowNumber); })[0];
+    if (!row) { toast('That printer is no longer on the list. Refresh and try again.'); return; }
+    state.overlay = { type: 'printer-edit', mode: 'location', row: row.row, original: printerSnapshot(row), draft: printerSnapshot(row), lastUpdated: String(row.lastUpdated || ''), error: '', saving: false };
+    renderOverlay();
+  }
   function openPrinterAdd() {
     var blank = { branch: '', person: '', printer: '', toner: '', notes: '', dymo: '' };
     state.overlay = { type: 'printer-edit', mode: 'add', row: null, original: null, draft: blank, error: '', saving: false };
@@ -1037,6 +1047,20 @@
     var d = o.draft;
     function field(key, label, extra) {
       return '<div class="field"><label for="pe-' + key + '">' + label + '</label><input id="pe-' + key + '" data-field="printer-edit-' + key + '" value="' + esc(d[key] || '') + '" autocomplete="off"' + (extra || '') + '></div>';
+    }
+    if (o.mode === 'location') {
+      var orig = o.original || {};
+      var printerName = String(orig.printer || '').trim();
+      return '<h2>Update location</h2>' +
+        '<p class="hint">Change where this printer is. Saved to the Printer List, and the Last updated date is set to today.</p>' +
+        '<p class="printer-location-now">Printer: ' + (printerName ? esc(printerName) : '&mdash;') +
+        (String(orig.toner || '').trim() ? ' &middot; Toner: ' + esc(String(orig.toner).trim()) : '') + '<br>Last updated: ' +
+        (String(o.lastUpdated || '').trim() ? esc(String(o.lastUpdated).trim()) : 'not yet') + '</p>' +
+        field('person', 'Person / Location <span class="req">Required</span>', ' list="printer-names"') +
+        field('branch', 'Branch', ' list="printer-branches"') +
+        '<datalist id="printer-branches">' + printerBranches().map(function (b) { return '<option value="' + esc(b) + '"></option>'; }).join('') + '</datalist>' +
+        (o.error ? '<p class="printer-edit-error" role="alert">' + esc(o.error) + '</p>' : '') +
+        '<button class="primary full" data-action="printer-save"' + (o.saving ? ' disabled' : '') + '>' + (o.saving ? 'Saving…' : 'Save') + '</button>';
     }
     return '<h2>' + (o.mode === 'add' ? 'Add a printer' : 'Edit printer') + '</h2>' +
       '<p class="hint">' + (o.mode === 'add' ? 'Adds a new row to the Printer List.' : 'Changes are saved to the Printer List. If someone changes printers, change the person here.') + '</p>' +
@@ -1058,7 +1082,8 @@
     o.saving = true;
     renderOverlay();
     var payload = printerSnapshot(o.draft);
-    if (o.mode === 'edit') { payload.row = o.row; payload.original = o.original; }
+    if (o.mode === 'edit' || o.mode === 'location') { payload.row = o.row; payload.original = o.original; }
+    var locationMode = o.mode === 'location';
     runServer(o.mode === 'add' ? 'addPrinterRow' : 'savePrinterRow', payload).then(function (res) {
       o.saving = false;
       if (!res || res.ok === false) {
@@ -1074,7 +1099,7 @@
       if (state.overlay === o) state.overlay = null;
       // Show the saved printer under its (possibly new) person.
       state.printerQuery = payload.person;
-      toast(o.mode === 'add' ? 'Printer added' : 'Saved to the Printer List');
+      toast(o.mode === 'add' ? 'Printer added' : (locationMode ? 'Location updated' : 'Saved to the Printer List'));
       render();
     }).catch(function (err) {
       o.saving = false;
@@ -1607,6 +1632,7 @@
     var action = node.getAttribute('data-action');
     var id = node.getAttribute('data-id');
     if (action === 'printer-edit') { openPrinterEdit(node.getAttribute('data-row')); return; }
+    if (action === 'printer-location') { openPrinterLocation(node.getAttribute('data-row')); return; }
     if (action === 'printer-add') { openPrinterAdd(); return; }
     if (action === 'printer-save') { savePrinterEdit(); return; }
     if (action === 'printer-pick' || action === 'printer-clear') {
