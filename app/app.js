@@ -59,16 +59,104 @@
     return String(n);
   }
   function eq(a, b) { return String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase(); }
+  // Unit words for counts. The same rule is used by the app (plural) and the data line (plural_).
+  //  - abbreviations (ea, pk, ct, pcs, oz, ...) and words alike in both forms (each, dozen, gross) never change;
+  //  - a unit saved already plural (Bundles, Boxes, Pairs) stays as saved for any count other than 1;
+  //  - a singular unit is pluralised properly (Bundle -> Bundles, Box -> Boxes, Battery -> Batteries);
+  //  - a count of exactly 1 uses the singular (Bundles -> Bundle), but only when that is safe; otherwise the unit stays as saved;
+  //  - matching ignores case, and the saved casing is kept (BUNDLES -> BUNDLE, Boxes -> Box).
+  var UNIT_ABBREVIATIONS_ = {
+    ea: 1, pk: 1, pkg: 1, pkgs: 1, ct: 1, pc: 1, pcs: 1, bx: 1, cs: 1, rl: 1, dz: 1, doz: 1, pr: 1, prs: 1,
+    oz: 1, lb: 1, lbs: 1, kg: 1, g: 1, gal: 1, qt: 1, pt: 1, ml: 1, l: 1, ft: 1, yd: 1, sq: 1, btl: 1, btls: 1,
+    sht: 1, shts: 1, rm: 1, bg: 1, bgs: 1, u: 1
+  };
+  var UNIT_INVARIANT_ = { each: 1, dozen: 1, gross: 1, series: 1, hundred: 1, thousand: 1, stationery: 1, equipment: 1 };
+  // Irregular forms: singular -> plural.
+  var UNIT_IRREGULAR_ = { foot: 'feet', half: 'halves', knife: 'knives', leaf: 'leaves', shelf: 'shelves', loaf: 'loaves' };
+  // Plurals of consonant+y words, safe to turn back into the singular.
+  var UNIT_Y_PLURALS_ = { batteries: 1, pennies: 1, supplies: 1, copies: 1, caddies: 1, dollies: 1, trolleys: 1, trollies: 1 };
+  // Singular words that end in a single "s".
+  var UNIT_SINGULAR_S_ = { bus: 'buses', gas: 'gases', canvas: 'canvases', atlas: 'atlases', lens: 'lenses' };
+
+  function unitAllUpper_(word) {
+    var letters = word.replace(/[^A-Za-z]/g, '');
+    return letters.length > 1 && letters === letters.toUpperCase();
+  }
+  function unitSuffix_(word, suffix) { return unitAllUpper_(word) ? suffix.toUpperCase() : suffix; }
+  function unitIsAbbrev_(lower) {
+    if (UNIT_ABBREVIATIONS_[lower]) return true;
+    // Short tokens with no vowel, such as "ct" or "pk", are abbreviations.
+    return lower.length <= 3 && /^[a-z]+$/.test(lower) && !/[aeiouy]/.test(lower);
+  }
+  function unitIrregularPlural_(lower) {
+    for (var k in UNIT_IRREGULAR_) if (UNIT_IRREGULAR_[k] === lower) return k;
+    return '';
+  }
+  function unitIsPluralWord_(word) {
+    var lower = word.toLowerCase();
+    if (unitIrregularPlural_(lower)) return true;
+    if (UNIT_IRREGULAR_[lower] || UNIT_SINGULAR_S_[lower]) return false;
+    if (/(ss|us|is)$/.test(lower)) return false;
+    return lower.length > 2 && /s$/.test(lower);
+  }
+  function unitMakePlural_(word) {
+    var lower = word.toLowerCase();
+    if (UNIT_IRREGULAR_[lower]) return word.slice(0, -lower.length) + (unitAllUpper_(word) ? UNIT_IRREGULAR_[lower].toUpperCase() : UNIT_IRREGULAR_[lower]);
+    if (UNIT_SINGULAR_S_[lower]) return word + unitSuffix_(word, UNIT_SINGULAR_S_[lower].slice(lower.length));
+    if (/(s|x|z|ch|sh)$/.test(lower)) return word + unitSuffix_(word, 'es');
+    if (/[^aeiou]y$/.test(lower)) return word.slice(0, -1) + unitSuffix_(word, 'ies');
+    if (/[^aeiou]o$/.test(lower)) return word + unitSuffix_(word, 'es');
+    return word + unitSuffix_(word, 's');
+  }
+  // Singular of a word saved as plural, or '' when it cannot be told safely.
+  function unitMakeSingular_(word) {
+    var lower = word.toLowerCase();
+    var irr = unitIrregularPlural_(lower);
+    if (irr) {
+      if (unitAllUpper_(word)) return irr.toUpperCase();
+      var cap = word.charAt(0) !== word.charAt(0).toLowerCase();
+      return cap ? irr.charAt(0).toUpperCase() + irr.slice(1) : irr;
+    }
+    for (var s in UNIT_SINGULAR_S_) if (UNIT_SINGULAR_S_[s] === lower) return word.slice(0, s.length);
+    // -ies plurals: only change to -y for words known to be consonant+y (Batteries -> Battery); others stay as saved.
+    if (/ies$/.test(lower)) return UNIT_Y_PLURALS_[lower] ? word.slice(0, -3) + unitSuffix_(word, 'y') : '';
+    if (lower.length > 4 && /(ches|shes|xes|sses|zzes)$/.test(lower)) return word.slice(0, -2);
+    // "bottles" -> "bottle", "tubes" -> "tube", "sleeves" -> "sleeve": the plural only added "s".
+    if (lower.length > 3 && /es$/.test(lower) && /e$/.test(lower.slice(0, -1)) && !/ees$/.test(lower)) return word.slice(0, -1);
+    if (lower.length > 4 && /[^aeiou]oes$/.test(lower)) return word.slice(0, -2);
+    // "cases" -> "case", "sizes" -> "size", "packages" -> "package": the plural only added "s".
+    if (lower.length > 3 && /(ses|zes|ges|ces)$/.test(lower)) return word.slice(0, -1);
+    // Any other word ending in "es" is ambiguous, so keep it as saved.
+    if (/es$/.test(lower)) return '';
+    if (lower.length > 3 && /s$/.test(lower) && !/(ss|us|is)$/.test(lower)) return word.slice(0, -1);
+    return '';
+  }
+  function unitWordForCount_(count, word) {
+    var bare = word.replace(/\.$/, '');
+    var lower = bare.toLowerCase();
+    if (!/[a-z]/i.test(bare) || bare !== word) return word;
+    if (unitIsAbbrev_(lower) || UNIT_INVARIANT_[lower]) return word;
+    var one = Math.abs(Number(count) - 1) < 1e-9;
+    if (unitIsPluralWord_(bare)) {
+      if (!one) return word;
+      return unitMakeSingular_(bare) || word;
+    }
+    return one ? word : unitMakePlural_(bare);
+  }
+  function unitLabelForCount_(count, label) {
+    var text = String(label);
+    var m = text.match(/^(\s*)(\S+)([\s\S]*)$/);
+    if (!m) return text;
+    var head = m[2], tail = m[3];
+    if (/\S/.test(tail) && !/^\s+(of|per)\b/i.test(tail)) {
+      var t = tail.match(/^([\s\S]*\s)(\S+)(\s*)$/);
+      if (t) return m[1] + head + t[1] + unitWordForCount_(count, t[2]) + t[3];
+    }
+    return m[1] + unitWordForCount_(count, head) + tail;
+  }
   function plural(count, name) {
     var label = String(name || 'each');
-    if (Math.abs(Number(count) - 1) < 1e-9) return label;
-    var lower = label.toLowerCase();
-    if (lower === 'each') return label;
-    if (lower === 'box') return lower === label ? 'boxes' : label + 'es';
-    if (lower === 'pack') return lower === label ? 'packs' : label + 's';
-    if (/(ch|sh|x|s)$/.test(lower)) return label + 'es';
-    if (/[^aeiou]y$/.test(lower)) return label.slice(0, -1) + 'ies';
-    return label + 's';
+    return unitLabelForCount_(count, label);
   }
   function itemUnit(item) {
     return String((item && (item.unit || item.baseUnit)) || 'each');
