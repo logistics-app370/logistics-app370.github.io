@@ -1387,7 +1387,8 @@
       unit: 'each', contentsNote: '',
       thresholdEntry: '', thresholdUnit: 'each', reorderEntry: '', reorderUnit: 'each',
       vendor: '', orderMethod: '', orderUrl: '', vendorEmail: '', emailNotes: '', sku: '', notes: '',
-      more: false, error: ''
+      more: false, error: '',
+      initialCount: ''
     };
   }
   function draftFrom(item) {
@@ -1415,6 +1416,21 @@
     draft.more = true;
     return draft;
   }
+  // Optional count on the Add item form, in the item's unit. Blank means "not counted yet".
+  function initialCountHtml(draft) {
+    if (!draft || draft.id) return '';
+    var unit = draft.unit || 'each';
+    return '<div class="field"><label>Count / On hand (optional)</label><div class="url-row"><input data-field="initialCount" inputmode="decimal" value="' + esc(draft.initialCount || '') + '" placeholder="Leave blank to count later"><span class="quiet">' + esc(unit) + '</span></div>' +
+      '<p class="hint">How many ' + esc(plural(2, unit)) + ' are on hand now. Leave it blank to count later.</p></div>';
+  }
+  // Returns { blank: true } , { value: n } or { error: text }.
+  function readInitialCount(draft) {
+    var raw = draft && draft.initialCount != null ? String(draft.initialCount).trim() : '';
+    if (!raw) return { blank: true };
+    var n = Number(raw);
+    if (!isFinite(n) || n < 0) return { error: 'Enter the count as zero or a positive number, or leave it blank.' };
+    return { value: n };
+  }
   function renderEdit() {
     var draft = state.draft || blankDraft();
     var more = draft.more ? '' : ' hidden';
@@ -1426,6 +1442,7 @@
       '<div class="field"><label>Name <span class="req">Required</span></label><input data-field="name" value="' + esc(draft.name) + '" placeholder="Windowed envelopes"></div>' +
       '<div class="field"><label>Category <span class="req">Required</span></label><button class="choice" data-action="pick" data-kind="category">' + esc(draft.category || 'Choose a category') + '</button></div>' +
         unitChipsHtml(draft) +
+        initialCountHtml(draft) +
         '<div class="field"><label>What&apos;s inside (optional)</label><input data-field="contentsNote" value="' + esc(draft.contentsNote) + '" placeholder="5 boxes per case"></div>' +
         '<div class="field"><label>Order link (optional)</label><div class="url-row"><input data-field="orderUrl" placeholder="Paste a product link" value="' + esc(draft.orderUrl || '') + '"><button class="secondary" data-action="paste-draft-url">Paste</button></div>' + orderOpenWrapHtml(draft.orderUrl) + '<p class="hint">Opens the product page in a new tab. You can change this anytime.</p></div>' +
         '<div class="field"><label>Reorder at — when on hand is at or below</label><div class="url-row"><input data-field="thresholdEntry" inputmode="decimal" value="' + esc(draft.thresholdEntry) + '" placeholder="3"><span class="quiet">' + esc(draft.unit || 'each') + '</span></div></div>' +
@@ -2249,6 +2266,9 @@
     if (!draft || draft.saving) return;
     if (!draft.name.trim()) { draft.error = 'Add a name.'; refreshEditSaveUi(); return; }
     if (!draft.category.trim()) { draft.error = 'Choose a category.'; refreshEditSaveUi(); return; }
+    var isNew = !draft.id;
+    var initial = isNew ? readInitialCount(draft) : { blank: true };
+    if (initial.error) { draft.error = initial.error; refreshEditSaveUi(); return; }
     draft.error = '';
     draft.saving = true;
     draft.saveMode = addAnother ? 'another' : 'item';
@@ -2272,6 +2292,11 @@
       quantityOmitted: true,
       applyDefaultLocation: !draft.locationTouched && !draft.location
     };
+    // A count typed on the Add item form is saved with the item itself: one request, one lock.
+    if (isNew && !initial.blank) {
+      payload.quantity = initial.value;
+      payload.quantityOmitted = false;
+    }
     runServer('saveItem', payload).then(function (res) {
       draft.saving = false;
       draft.saveMode = '';
@@ -2284,7 +2309,9 @@
       applyLists(res.lists);
       mergeItem(res.item);
       persistBootCache();
-      toast(draft.id ? 'Saved' : 'Item added');
+      var savedItem = res.item || {};
+      var countedOnAdd = isNew && !initial.blank && savedItem.quantity != null && savedItem.quantity !== '';
+      toast(draft.id ? 'Saved' : (countedOnAdd ? 'Item added and counted' : 'Item added'));
       // The user moved on or opened a new form meanwhile: do not pull them back.
       if (!stillOnDraft(draft)) return;
       if (addAnother && !draft.id) {
@@ -2292,6 +2319,18 @@
         state.view = 'edit';
         render();
         scrollEditToTop(true);
+        return;
+      }
+      // Newly added and still uncounted (count left blank, or a data line that does not take a
+      // count on add yet): open the count screen for it straight away.
+      if (isNew && savedItem.id && (savedItem.quantity == null || savedItem.quantity === '')) {
+        state.draft = null;
+        state.selectedId = savedItem.id;
+        startCount(false, [savedItem.id]);
+        if (!initial.blank) {
+          state.countInputs[itemUnit(findItem(savedItem.id) || savedItem)] = String(initial.value);
+          render();
+        }
         return;
       }
       showItem(res.item.id);
