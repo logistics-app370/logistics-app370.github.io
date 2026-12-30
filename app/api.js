@@ -17,6 +17,7 @@
     savePrinterRow: 1, addPrinterRow: 1,
     listUsers: 1, addUser: 1, removeUser: 1, signOutUser: 1, setUserRole: 1
   };
+  var READ_ONLY_ACTIONS = { getBootstrap: 1, listUsers: 1 };
   var REFRESH_AFTER_MS = 45000;
   var started = false;
   var lastBootAt = 0;
@@ -68,10 +69,16 @@
       return res.json();
     }).catch(function (err) {
       clearTimeout(timer);
-      if (attempt < 2 && (!err || err.name === 'TypeError' || err.name === 'AbortError')) {
+      var isRead = !!(body && READ_ONLY_ACTIONS[body.action]);
+      var isAbort = !!(err && err.name === 'AbortError');
+      var isNet = !err || err.name === 'TypeError';
+      if (attempt < 2 && (isRead ? (isNet || isAbort) : isNet)) {
         return wait(700 * (attempt + 1)).then(function () { return post(body, attempt + 1); });
       }
-      if (err && (err.name === 'TypeError' || err.name === 'AbortError')) throw new Error('No connection. Your change was not saved. Try again when you have signal.');
+      if (isAbort && !isRead) {
+        throw new Error('Saving is taking too long. Check the item list before trying again.');
+      }
+      if (isNet || isAbort) throw new Error('No connection. Your change was not saved. Try again when you have signal.');
       throw err;
     });
   }
